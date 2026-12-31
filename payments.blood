@@ -393,32 +393,130 @@ fn ref_error(s: str, what: str) -> str {
 // degenerate however long it is, like all-same-byte session
 // entropy: length is not entropy, and a shape check that
 // only counts bytes would wave it through as a 32-byte
-// secret. The same holds for any exact repetition of a
-// shorter pattern ("abab...", "abcabc...", a 16-byte half
-// written twice): the whole secret is determined by at most
-// half its bytes, so its entropy is at most half its length
-// however long it is. No shape check can prove a secret is
-// random, but this one can refuse the provably-not-random
-// cases: an exact period of at most half the length (the
-// final repetition may be truncated).
+// secret. The same holds for any repetition of a shorter
+// pattern ("abab...", "abcabc...", a 16-byte half written
+// twice), and a near-repetition is no better: mutating a
+// few bytes of the second half, or of every repeat, leaves
+// a secret determined by at most half its bytes plus the
+// mutation positions and values. So a period of at most
+// half the length whose comparisons match at least three
+// times in four is degenerate (the final repetition may be
+// truncated); an exact period is the zero-mismatch case. A
+// sequential secret is weaker still: one constant
+// byte-to-byte difference (mod 256) fitting at least three
+// steps in four determines the whole secret from its first
+// byte, the step, and the break positions and values --
+// "abcdefghijklmnopqrstuvwxyz012345", "abcdefghijklmnop", the
+// same run with a few bytes replaced, and a block-shifted
+// run ("abcdbcdecdef...") are placeholders, not 32/16 bytes
+// of entropy, and neither is a mostly-constant secret with
+// a few different bytes. Finally, a secret drawn from a
+// tiny alphabet carries at most log2(alphabet) bits per
+// byte however irregular the order: 32 bytes over two
+// symbols is at most 32 bits, over four at most 64, over
+// eight at most 96 -- all brute-forceable, and none of them
+// the 128 bits a 16-byte secret or session entropy is
+// supposed to carry. At most eight distinct bytes whose
+// alphabet capacity is under 128 bits is therefore
+// degenerate too; a longer encoding over the same alphabet
+// (64 bytes over four symbols, 128 over two) reaches the
+// bound and passes, as does any secret over a wider
+// alphabet (hex, base64, a passphrase, raw random bytes
+// each show far more than eight distinct bytes at these
+// lengths). No shape check can prove a secret is random,
+// but this one can refuse the provably-not-random cases.
+// Algebraic sequences (quadratic, Fibonacci, geometric) and
+// separator-grouped runs still pass: this refuses shapes,
+// it does not grade entropy.
 fn is_degenerate_bytes(secret: Vec<u8>) -> bool {
     let period: u64 = 1
     loop {
         if period * 2 > secret.len() { break }
-        let periodic = true
+        let comparisons = secret.len() - period
+        let mismatches: u64 = 0
         let i: u64 = period
         loop {
             if i >= secret.len() { break }
             if secret[i] != secret[i - period] {
-                periodic = false
-                break
+                mismatches = mismatches + 1
+                // More than one mismatch in four comparisons
+                // is not near-periodic at this period; stop
+                // counting so random secrets cost a few
+                // comparisons per period, not a full scan.
+                if mismatches * 4 > comparisons { break }
             }
             i = i + 1
         }
-        if periodic { return true }
+        if mismatches * 4 <= comparisons { return true }
         period = period + 1
     }
+    is_sequential_bytes(secret)
+        || is_small_alphabet_bytes(secret)
+}
+
+// True when some constant difference (mod 256) fits at
+// least three steps in four. With at most a quarter of the
+// steps breaking, one of the first quarter-plus-one
+// differences is the step, so only those are tried as
+// candidates. Below 16 bytes every caller refuses the
+// secret as too short anyway, and a quarter of the steps
+// would cover most of the secret, so the shape is only
+// judged at the lengths secrets and entropy actually use.
+fn is_sequential_bytes(secret: Vec<u8>) -> bool {
+    if secret.len() < 16 { return false }
+    let max_breaks = (secret.len() - 1) / 4
+    let candidate: u64 = 1
+    loop {
+        if candidate > max_breaks + 1 { break }
+        let step = (secret[candidate].to_i64()
+            - secret[candidate - 1].to_i64() + 256) % 256
+        let breaks: u64 = 0
+        let i: u64 = 1
+        loop {
+            if i >= secret.len() { break }
+            let diff = (secret[i].to_i64()
+                - secret[i - 1].to_i64() + 256) % 256
+            if diff != step { breaks = breaks + 1 }
+            if breaks > max_breaks { break }
+            i = i + 1
+        }
+        if breaks <= max_breaks { return true }
+        candidate = candidate + 1
+    }
     false
+}
+
+// True when at most eight distinct bytes appear and the
+// alphabet they imply cannot carry 128 bits at this length:
+// the longest length still under 128 bits is 127 bytes over
+// two symbols, 80 over three, 63 over four, 55 over five,
+// 49 over six, 45 over seven, and 42 over eight. Counting
+// stops at the ninth distinct byte, so a wide-alphabet
+// secret costs a short scan. Below 16 bytes every caller
+// refuses the secret as too short anyway.
+fn is_small_alphabet_bytes(secret: Vec<u8>) -> bool {
+    if secret.len() < 16 { return false }
+    let seen = Vec.new<u8>()
+    for b in secret {
+        let known = false
+        for s in seen {
+            if s == b { known = true }
+        }
+        if !known {
+            seen.push(b)
+            if seen.len() > 8 { return false }
+        }
+    }
+    let max_len: u64 = match seen.len() {
+        2 => 127,
+        3 => 80,
+        4 => 63,
+        5 => 55,
+        6 => 49,
+        7 => 45,
+        _ => 42,
+    }
+    secret.len() <= max_len
 }
 
 fn is_degenerate_secret_text(secret: str) -> bool {
@@ -1307,10 +1405,11 @@ fn clone_metadata(metadata: Map<str, str>) -> Map<str, str> {
 // random source -- never a timestamp, counter, order id, or a
 // hash of guessable fields, all of which produce a predictable
 // id in a well-formed shape. Degenerate entropy -- one
-// repeated byte, or any exact repetition of a pattern at
-// most half its length -- is refused (a broken or stubbed
-// random source), but no
-// shape check can prove entropy quality: prefer
+// repeated byte, any near-repetition of a pattern at
+// most half its length, a sequential run, or a tiny
+// alphabet under 128 bits of capacity -- is refused
+// (a broken or stubbed random source), but no shape check
+// can prove entropy quality: prefer
 // `new_checkout_session_id`, which draws from the operating
 // system, and enforce uniqueness where sessions are stored.
 pub fn checkout_session_id_from_entropy(
@@ -1581,35 +1680,66 @@ pub fn CheckoutSession.cancel_at(
     .Ok(())
 }
 
+// One Money as a fingerprint field. A valid currency keeps
+// the `format` spelling, so fingerprints of valid sessions
+// are unchanged. An invalid currency must not fingerprint
+// through `format`: its "???" placeholder is a display
+// redaction, and hashing it would collapse every invalid
+// code ("US", "EU", "") into one field, so two different
+// hand-built requests under one idempotency key would
+// replay instead of conflict -- the same collapse
+// `refund_fingerprint` already refuses. The raw code is
+// hashed instead, behind a prefix no valid format can
+// produce, with the minor amount first so the encoding
+// stays injective whatever the raw text holds.
+fn money_fingerprint_field(m: Money) -> str {
+    if is_valid_currency(m.currency) {
+        m.format()
+    } else {
+        "invalid-currency:${m.minor}:${m.currency}"
+    }
+}
+
 // Fingerprint of a checkout request for idempotency checks.
 // Every field that changes what the request means is included:
 // the session id, the computed total, the customer, both return
-// URLs, the expiry, every line item, and the metadata in sorted
-// key order. The same idempotency key presented with different
-// metadata, a different expiry, or a different session id is a
-// different request and must conflict, never replay the first
-// session. Line item names fingerprint in the canonical
-// trimmed form `CheckoutSession.new` stores, so a hand-built
-// or deserialized session with a padded name is the same
+// URLs, the expiry, the session's own idempotency key, every
+// line item, and the metadata in sorted key order. The same
+// store key presented with different metadata, a different
+// expiry, a different session id, or a different session
+// idempotency key is a different request and must conflict,
+// never replay the first session -- and a session whose
+// idempotency key was mutated after creation no longer
+// matches the fingerprint stored at creation, so the tamper
+// check before completing catches it instead of forwarding
+// a fresh key to the provider and duplicating the checkout.
+// Line item names fingerprint in the canonical trimmed form
+// `CheckoutSession.new` stores, so a hand-built or
+// deserialized session with a padded name is the same
 // request, not a conflict. Status, payment reference, and
-// creation time are excluded: they change over the session's life or with the
-// clock, not with the request's meaning. Field order is fixed
-// and every value is length-prefixed, so two different requests
-// cannot collide by shifting field boundaries.
+// creation time are excluded: they change over the session's
+// life or with the clock, not with the request's meaning.
+// Field order is fixed and every value is length-prefixed,
+// so two different requests cannot collide by shifting field
+// boundaries. The domain tag is `checkout-v3`: fingerprints
+// stored under `checkout-v2` do not match, so an in-progress
+// claim fingerprinted before this change conflicts (fails
+// closed) instead of replaying after it.
 pub fn checkout_fingerprint(session: CheckoutSession) -> str {
     let fields = Vec.new<str>()
-    fields.push("checkout-v2")
+    fields.push("checkout-v3")
     fields.push(session.id.clone())
-    fields.push(session.amount_total.format())
+    fields.push(money_fingerprint_field(session.amount_total))
     fields.push(session.customer_ref.clone())
     fields.push(session.success_url.clone())
     fields.push(session.cancel_url.clone())
     fields.push("${session.expires_at}")
+    fields.push(session.idempotency_key.clone())
     fields.push("line_items:${session.line_items.len()}")
     for item in session.line_items {
         fields.push(trim_text(item.name))
         fields.push("${item.quantity}")
-        fields.push(item.unit_amount.format())
+        fields.push(money_fingerprint_field(item.unit_amount))
     }
     let keys = Vec.new<str>()
     session.metadata.for_each({ k, _v => keys.push(k.clone()) })
@@ -1818,7 +1948,7 @@ pub struct IdempotencyStore {
 pub fn IdempotencyStore.new(secret: str) -> Result<IdempotencyStore, str> {
     if secret.len() < 32 || secret.len() > 255 || has_control(secret)
         || is_degenerate_secret_text(secret) {
-        return .Err("idempotency store secret must be 32-255 bytes without control characters and not a repeated pattern")
+        return .Err("idempotency store secret must be 32-255 bytes without control characters and not a repeated, sequential, or small-alphabet pattern")
     }
     .Ok(IdempotencyStore {
         records: Map.new<str, IdempotencyRecord>(),
@@ -3263,7 +3393,7 @@ pub struct EventStore {
 pub fn EventStore.new(secret: str) -> Result<EventStore, str> {
     if secret.len() < 32 || secret.len() > 255 || has_control(secret)
         || is_degenerate_secret_text(secret) {
-        return .Err("event store secret must be 32-255 bytes without control characters and not a repeated pattern")
+        return .Err("event store secret must be 32-255 bytes without control characters and not a repeated, sequential, or small-alphabet pattern")
     }
     .Ok(EventStore {
         records: Map.new<str, EventRecord>(),

@@ -5,6 +5,56 @@ The format follows Keep a Changelog, and versions follow semantic versioning.
 
 ## [Unreleased]
 
+- Differential review round 12 (residuals of the round 10
+  periodic-secret, round 11 sequential-secret, and checkout
+  fingerprint fixes; breaking for near-pattern secrets and
+  stored checkout fingerprints): a near-repetition of a
+  pattern at most half the length (matching at least three
+  comparisons in four -- a half written twice with a few
+  bytes changed, a short pattern mutated in later repeats)
+  and a sequential run fitting at least three steps in four
+  (the alphabet placeholder with a few bytes replaced, a
+  block-shifted run) are now refused as degenerate by both
+  stores, webhook signing, and
+  `checkout_session_id_from_entropy`, and fail webhook
+  verification generically -- rounds 10/11 refused only exact
+  repetitions and at most two breaks, so both near shapes
+  passed. A secret over a tiny alphabet (at most eight
+  distinct bytes whose capacity is under 128 bits, such as
+  32 irregular bytes over two symbols -- at most 32 bits) is
+  refused the same way; a longer encoding over the same
+  alphabet reaching 128 bits, and wide-alphabet secrets
+  (hex, base64, passphrases, raw random bytes), still pass.
+  `checkout_fingerprint` now covers the session's own
+  idempotency key under the `checkout-v3` tag: two sessions
+  differing only there no longer fingerprint identically
+  (replaying each other under one store key, or passing the
+  stored-fingerprint tamper check after the key was mutated
+  on the way to the provider). Fingerprints stored under
+  `checkout-v2` do not match, so an in-progress claim
+  fingerprinted before this change conflicts instead of
+  replaying. The suite is 89 tests.
+
+- Differential review round 11 (residuals of the round 10
+  periodic-secret and `Money.format` fixes; breaking for
+  sequential secrets and entropy the old code silently
+  accepted): a secret or session-id entropy with one
+  constant byte-to-byte difference broken at most twice
+  (`abcdefghijklmnopqrstuvwxyz012345`, `abcdefghijklmnop`, a
+  mostly-constant secret with one different byte) is now
+  refused as degenerate by both stores, webhook signing,
+  and `checkout_session_id_from_entropy`, and fails webhook
+  verification generically -- round 10 refused only exact
+  repetitions, so the sequential placeholder passed as a
+  32-byte secret. `checkout_fingerprint` no longer hashes
+  the `???` placeholder `Money.format` prints for an
+  invalid currency: the raw invalid code is fingerprinted
+  instead, so hand-built sessions totalling `US` and `EU`
+  conflict under one idempotency key instead of replaying
+  each other, as `refund_fingerprint` already ensured.
+  Valid sessions fingerprint exactly as before. The suite
+  is 88 tests.
+
 - Differential review round 10 (residuals of the round 9
   degenerate-secret fix and of `Money.format`; breaking for
   secrets and hand-built amounts the old code silently

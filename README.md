@@ -154,7 +154,8 @@ unique id -- a provider session id, or
 `new_checkout_session_id()` (32 bytes of operating-system
 randomness as `cs_<hex>`; `checkout_session_id_from_entropy`
 is the pure form for caller-supplied entropy of 16-64 bytes,
-degenerate repeated-pattern entropy refused) -- enforce
+degenerate near-repeated-pattern, sequential, or
+small-alphabet entropy refused) -- enforce
 uniqueness where sessions are stored, and
 bind the session to the authenticated customer in your own layer
 before completing it: a predictable id such as `cs_1` can be
@@ -199,13 +200,21 @@ Lifecycle transitions are guarded:
 
 `checkout_fingerprint(session)` produces a stable request
 fingerprint for idempotency checks. It covers the session id,
-total, customer, return URLs, expiry, line items, and metadata
-(in sorted key order), so the same key presented with different
-metadata or a different expiry conflicts instead of replaying
-the first session. Line item names fingerprint in their
+total, customer, return URLs, expiry, the session's own
+idempotency key, line items, and metadata (in sorted key
+order), so the same key presented with different metadata, a
+different expiry, or a different session idempotency key
+conflicts instead of replaying the first session. The domain
+tag is `checkout-v3`; a fingerprint stored under `checkout-v2`
+does not match, so an in-progress claim fingerprinted before
+the change conflicts (fails closed) instead of replaying. Line item names fingerprint in their
 canonical trimmed form, so a hand-built or deserialized
 session with a padded name replays the stored session instead
-of conflicting into a second checkout. Return URLs are
+of conflicting into a second checkout. Amounts fingerprint in
+their `format` spelling, except an invalid currency, which
+fingerprints as its raw code: the `???` placeholder is a
+display redaction, and hashing it would collapse every
+invalid code into one request. Return URLs are
 parsed, not prefix-matched: https anywhere, http only on an
 exact loopback host (`localhost`, `127.0.0.1`, `[::1]`, each
 with an optional valid port); userinfo, backslashes, and
@@ -272,10 +281,16 @@ let verified = bloodstack_payments.verify_webhook(
   each unauthenticated delivery cost unbounded work. Drop
   the previous secret once the roll ends; until then a
   delivery signed only with it still verifies.
-- Secrets shorter than 16 bytes, and degenerate secrets that
-  are an exact repetition of a pattern at most half their
-  length (`aaaa...`, `abab...`, a half written twice) however
-  long, are refused. Use a long random secret per endpoint.
+- Secrets shorter than 16 bytes, and degenerate secrets,
+  however long, are refused: a near-repetition of a pattern
+  at most half their length (matching at least three
+  comparisons in four -- `aaaa...`, `abab...`, a half written
+  twice with a few bytes changed), a sequential run (one
+  constant byte-to-byte difference fitting at least three
+  steps in four, such as the alphabet-plus-digits
+  placeholder), or a tiny alphabet (at most eight distinct
+  bytes whose capacity is under 128 bits, such as 32 bytes
+  over two symbols). Use a long random secret per endpoint.
 - `sign_webhook` produces a header for senders and tests.
 - `parse_webhook_event` reads the envelope of a verified payload:
   string `id` and `type`, and a required positive integer
@@ -370,8 +385,9 @@ The principal is an opaque reference id, not personal data.
 boundaries cannot be shifted to forge a collision.
 
 `IdempotencyStore.new(secret)` takes a secret of at least 32
-bytes from your secret manager (an exact repetition of a
-pattern at most half its length is refused as degenerate,
+bytes from your secret manager (a near-repetition of a
+pattern at most half its length, a sequential run, or a tiny
+alphabet under 128 bits of capacity is refused as degenerate,
 however long; the same check guards `EventStore`). It keys
 the lease tokens below,
 so knowing a key and fingerprint is not enough to forge a
@@ -566,7 +582,7 @@ Dispute webhook events parse through the generic envelope.
 
 ```bash
 blood check
-blood test    # 86 tests
+blood test    # 89 tests
 cd examples && blood run     # checkout, idempotency replay, webhook, refund example
 ```
 

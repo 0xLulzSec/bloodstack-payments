@@ -2435,19 +2435,23 @@ test "differential r5 scoped fingerprint adoption via begin_scoped" {
 }
 
 test "differential r5 checkout session id entropy helper" {
+    // Irregular bytes: a sequential 1..16 is degenerate
+    // entropy and refused (round 11), not a fixture.
     let entropy: Vec<u8> = [
-        1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16,
+        58, 145, 7, 203, 99, 240, 18, 167,
+        84, 33, 214, 126, 5, 188, 71, 250,
     ]
     let id = match checkout_session_id_from_entropy(entropy) {
         .Ok(v) => v,
         .Err(_) => "",
     }
-    assert id == "cs_0102030405060708090a0b0c0d0e0f10"
+    assert id == "cs_3a9107cb63f012a75421d67e05bc47fa"
     assert is_valid_ref(id)
     // Deterministic in the entropy, different entropy differs.
     assert checkout_session_id_from_entropy(entropy) is .Ok(_)
     let other: Vec<u8> = [
-        16, 15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1,
+        250, 71, 188, 5, 126, 214, 33, 84,
+        167, 18, 240, 99, 203, 7, 145, 58,
     ]
     let other_id = match checkout_session_id_from_entropy(other) {
         .Ok(v) => v,
@@ -2868,18 +2872,20 @@ test "differential r6 bounded work lease claim and webhook secret shapes" {
     assert events.lookup("cust_42", "evt shape") is .None
     assert events.complete(claim, 1001, 300) is .Ok(())
 
-    let frag_a = "r6-"
-    let frag_b = "webhook-"
-    let unit = "${frag_a}${frag_b}secret-0123456789"
-    let max_secret = ""
+    // A 1024-byte secret at the cap, irregular printable
+    // bytes from a fixed LCG: repeating a unit to the cap is
+    // a near-periodic shape and refused as degenerate
+    // (round 12), not a fixture for the length bound.
+    let buf = std.bytes.Bytes.new()
+    let state: i64 = 123456789
+    let k: u64 = 0
     loop {
-        if max_secret.len() + unit.len() > 1024 { break }
-        max_secret = "${max_secret}${unit}"
+        if k >= 1024 { break }
+        state = (1103515245 * state + 12345) % 2147483648
+        buf.push_byte((33 + (state / 65536) % 94).to_u8())
+        k = k + 1
     }
-    loop {
-        if max_secret.len() >= 1024 { break }
-        max_secret = "${max_secret}x"
-    }
+    let max_secret = buf.to_str() ?? ""
     let payload = "{\"id\":\"evt_b6\",\"type\":\"x.y\",\"created\":1000}"
     let header = match sign_webhook(max_secret.clone(), 1000, payload) {
         .Ok(v) => v,
@@ -3707,13 +3713,211 @@ test "differential r10 money format placeholder periodic secret" {
     ) is .Err(_)
     assert checkout_session_id_from_entropy(
         bytes_of("abababababababab")) is .Err(_)
-    // Near misses are not exact repetitions and stay valid:
-    // one byte breaks the period, and ordinary test secrets
-    // are not periodic.
+    // A near miss is a near-repetition, not a fresh secret:
+    // one byte breaking the period is refused since round
+    // 12. Ordinary test secrets are not periodic.
     assert IdempotencyStore.new(
-        "0123456789abcdef0123456789abcdeX") is .Ok(_)
+        "0123456789abcdef0123456789abcdeX") is .Err(_)
     assert IdempotencyStore.new(
         "test-idempotency-secret-0123456789") is .Ok(_)
     assert sign_webhook(
         "whsec_test_secret_0123456789", 1000, "{}") is .Ok(_)
+}
+
+test "differential r11 sequential secret checkout fingerprint currency" {
+    // A sequential secret is determined by its first byte,
+    // the step, and at most two break positions/values,
+    // however long it is: the alphabet-plus-digits
+    // placeholder passed the round 10 exact-period check as
+    // a 32-byte secret, and "abcdefghijklmnop" as a 16-byte
+    // webhook secret. Both stores, webhook signing (single
+    // and rotation list), and session-id entropy refuse it;
+    // verification fails generically even correctly signed
+    // with it.
+    for sequential in [
+        "abcdefghijklmnopqrstuvwxyz012345",
+        "ABCDEFGHIJKLMNOPQRSTUVWXYZ012345",
+        "zyxwvutsrqponmlkjihgfedcba987654",
+        "abcdefghij0123456789ABCDEFGHIJKL",
+        "0123456789:;<=>?@ABCDEFGHIJKLMNO",
+        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaab",
+    ] {
+        assert IdempotencyStore.new(sequential.clone()) is .Err(_)
+        assert EventStore.new(sequential.clone()) is .Err(_)
+    }
+    assert sign_webhook("abcdefghijklmnop", 1000, "{}") is .Err(_)
+    assert sign_webhook_with_secrets(
+        ["whsec_test_secret_0123456789", "abcdefghijklmnop"],
+        1000, "{}",
+    ) is .Err(_)
+    let sequential_mac = hex_encode(vec_of_32(
+        std.crypto.hmac_sha256(
+            bytes_of("abcdefghijklmnop"), bytes_of("1000.{}"))))
+    assert verify_webhook(
+        "abcdefghijklmnop", "t=1000,v1=${sequential_mac}",
+        "{}", 1000, 300,
+    ) is .Err(_)
+    assert checkout_session_id_from_entropy(
+        bytes_of("abcdefghijklmnop")) is .Err(_)
+    // Three breaks from a constant step is still a
+    // sequential shape and is refused since round 12;
+    // ordinary test secrets stay valid: this refuses
+    // provable shapes, it does not grade entropy.
+    assert IdempotencyStore.new(
+        "abcXefghijklmnopqrstuvwx01234567") is .Err(_)
+    assert IdempotencyStore.new(
+        "test-idempotency-secret-0123456789") is .Ok(_)
+    assert sign_webhook(
+        "whsec_test_secret_0123456789", 1000, "{}") is .Ok(_)
+
+    // Round 10 made format() redact an invalid currency to
+    // "???", but checkout_fingerprint hashed the format, so
+    // every invalid code collapsed into one field: a
+    // hand-built session totalling "US" and one totalling
+    // "EU" fingerprinted identically and would replay each
+    // other under one idempotency key instead of
+    // conflicting -- the collapse refund_fingerprint already
+    // refused. The fingerprint now hashes the raw invalid
+    // code; format() still redacts for display.
+    assert Money { minor: 2999, currency: "US" }.format()
+        == "??? 29.99"
+    let total_us = sample_session()
+    total_us.amount_total = Money { minor: 2999, currency: "US" }
+    let total_eu = sample_session()
+    total_eu.amount_total = Money { minor: 2999, currency: "EU" }
+    let total_empty = sample_session()
+    total_empty.amount_total = Money { minor: 2999, currency: "" }
+    assert checkout_fingerprint(total_us)
+        != checkout_fingerprint(total_eu)
+    assert checkout_fingerprint(total_us)
+        != checkout_fingerprint(total_empty)
+    let item_us = sample_session()
+    item_us.line_items[0].unit_amount =
+        Money { minor: 1250, currency: "US" }
+    let item_eu = sample_session()
+    item_eu.line_items[0].unit_amount =
+        Money { minor: 1250, currency: "EU" }
+    assert checkout_fingerprint(item_us)
+        != checkout_fingerprint(item_eu)
+    // A valid session's amount fields are still the format
+    // spelling. (Round 12 added the session idempotency key
+    // and bumped the tag to checkout-v3, so the field list
+    // below is the current one.)
+    assert checkout_fingerprint(sample_session())
+        == fingerprint_fields([
+            "checkout-v3", "cs_1001", "USD 29.99", "cust_42",
+            "https://shop.example.com/success",
+            "https://shop.example.com/cancel",
+            "2800", "checkout_order-1001", "line_items:2",
+            "Notebook", "2", "USD 12.50",
+            "Pen", "1", "USD 4.99",
+            "metadata:0",
+        ])
+}
+
+test "differential r12 near periodic small alphabet fingerprint key" {
+    // Near-repetition is repetition with mutations: a half
+    // written twice with three bytes changed, a four-byte
+    // pattern mutated in later repeats, and a block-shifted
+    // sequential run each passed the exact-period (r10) and
+    // at-most-two-breaks (r11) checks. A period matching at
+    // least three comparisons in four, or a constant step
+    // fitting at least three steps in four, is degenerate:
+    // both stores, webhook signing, and session-id entropy
+    // refuse it, and verification fails generically even
+    // correctly signed with it.
+    for near in [
+        "0123456789abcdef0123456789abcXYZ",
+        "abcdabcdabceabcdabcfabcdabcgabcd",
+        "abcdbcdecdefdefgefghfghighijhijk",
+    ] {
+        assert IdempotencyStore.new(near) is .Err(_)
+        assert EventStore.new(near) is .Err(_)
+    }
+    assert sign_webhook(
+        "abcdabceabcfabcg", 1000, "{}",
+    ) is .Err(_)
+    let near_mac = hex_encode(vec_of_32(
+        std.crypto.hmac_sha256(
+            bytes_of("abcdabceabcfabcg"), bytes_of("1000.{}"))))
+    assert verify_webhook(
+        "abcdabceabcfabcg", "t=1000,v1=${near_mac}",
+        "{}", 1000, 300,
+    ) is .Err(_)
+    assert checkout_session_id_from_entropy(
+        bytes_of("abcdabceabcfabcg")) is .Err(_)
+
+    // A tiny alphabet caps entropy per byte however
+    // irregular the order: 32 bytes over two, three, four,
+    // or seven symbols carry at most 32, 51, 64, or 90
+    // bits. At most eight distinct bytes under 128 bits of
+    // alphabet capacity is degenerate in both stores,
+    // webhook signing, and session-id entropy, and fails
+    // verification generically.
+    for small in [
+        "bbbababbbbaaabbabaaaabbaaaaabbab",
+        "acbccacacacabcbccbbcbcaccaacbbbc",
+        "dcacbcccbaddaabdadbabbacadcdcadc",
+        "35477732752330452300315205413775",
+    ] {
+        assert IdempotencyStore.new(small) is .Err(_)
+        assert EventStore.new(small) is .Err(_)
+    }
+    assert sign_webhook("abbaaabaababaabb", 1000, "{}")
+        is .Err(_)
+    let small_mac = hex_encode(vec_of_32(
+        std.crypto.hmac_sha256(
+            bytes_of("abbaaabaababaabb"), bytes_of("1000.{}"))))
+    assert verify_webhook(
+        "abbaaabaababaabb", "t=1000,v1=${small_mac}",
+        "{}", 1000, 300,
+    ) is .Err(_)
+    assert checkout_session_id_from_entropy(
+        bytes_of("bbbababbbbaaabbabaaaabbaaaaabbab"))
+        is .Err(_)
+    // The bound is capacity, not alphabet alone: a longer
+    // encoding over the same alphabet reaches 128 bits and
+    // passes, and wide-alphabet secrets are untouched.
+    assert IdempotencyStore.new(
+        "ddbbbbbacdadbdbcdbbdbcaadcdacadbcadbdacbbbdbbaaabddadabcadcbdbab",
+    ) is .Ok(_)
+    assert IdempotencyStore.new(
+        "7462570226111242262357341521400536656665120",
+    ) is .Ok(_)
+    assert IdempotencyStore.new(
+        "1dd2c6bbc504012d6c3b698f36c72dba") is .Ok(_)
+    assert IdempotencyStore.new(
+        "correct horse battery staple 42!") is .Ok(_)
+    assert sign_webhook(
+        "whsec_test_secret_0123456789", 1000, "{}",
+    ) is .Ok(_)
+
+    // checkout_fingerprint covered every request field
+    // except the session's own idempotency key: two
+    // sessions differing only there fingerprinted
+    // identically, so under one store key the second
+    // replayed the first, and mutating the key after
+    // creation passed the stored-fingerprint tamper check
+    // on the way to forwarding a fresh key to the provider.
+    // The key is a fingerprint field now (checkout-v3).
+    let original = sample_session()
+    let mutated_key = sample_session()
+    mutated_key.idempotency_key = "checkout_order-9999"
+    let no_key = sample_session()
+    no_key.idempotency_key = ""
+    assert checkout_fingerprint(original)
+        != checkout_fingerprint(mutated_key)
+    assert checkout_fingerprint(original)
+        != checkout_fingerprint(no_key)
+    assert checkout_fingerprint(original)
+        == checkout_fingerprint(sample_session())
+    let store = test_store()
+    assert store.begin(
+        "cust_42", "checkout_shared-key",
+        checkout_fingerprint(original), 1000, 3600,
+    ) is .Ok(.Started(_))
+    assert store.begin(
+        "cust_42", "checkout_shared-key",
+        checkout_fingerprint(mutated_key), 1001, 3600,
+    ) is .Ok(.Conflict)
 }
