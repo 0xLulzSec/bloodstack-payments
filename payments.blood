@@ -1,0 +1,1500 @@
+namespace bloodstack_payments
+
+// bloodstack-payments: provider-agnostic payment core models in
+// pure Blood.
+//
+// This package performs no network I/O and moves no money. It gives
+// an application the pieces that stay the same whichever payment
+// service sits behind it:
+//
+// - Money as integer minor units plus an ISO 4217 currency code,
+//   with checked arithmetic, formatting, parsing, and splitting.
+//   Amounts never pass through floating point.
+// - A checkout session model with line items and a guarded status
+//   lifecycle (open, complete, expired, canceled).
+// - Webhook signature verification: HMAC-SHA256 over
+//   "<timestamp>.<payload>", compared in constant time, with a
+//   replay window around the caller-supplied current time, plus
+//   event parsing and duplicate-delivery detection.
+// - Idempotency keys: validation, deterministic derivation, request
+//   fingerprints, and an in-memory store that distinguishes a fresh
+//   attempt, a replay of a finished attempt, an attempt still in
+//   progress, and a key reused for a different request.
+// - A refund model and a ledger that caps cumulative refunds at
+//   the captured amount.
+//
+// Time is explicit: callers pass unix seconds (`now`) wherever a
+// decision depends on it, so every rule here is deterministic and
+// testable without a clock. Persistence is the caller's job: store
+// sessions, idempotency records, seen event ids, and refunds in
+// your own database, and treat the in-memory stores here as the
+// reference semantics for those tables.
+//
+// Card data never belongs in this layer. Collect payment details
+// through your payment service's hosted fields or redirect flow,
+// and keep only references (ids) in these models.
+
+pub const DEFAULT_WEBHOOK_TOLERANCE_SECONDS: i64 = 300
+pub const MAX_WEBHOOK_TOLERANCE_SECONDS: i64 = 3600
+pub const DEFAULT_IDEMPOTENCY_TTL_SECONDS: i64 = 86400
+
+const I64_MAX: i64 = 9223372036854775807
+const I64_MIN: i64 = -9223372036854775807 - 1
+
+// ---------- small helpers ----------
+
+pub fn bytes_of(s: str) -> Vec<u8> {
+    std.bytes.of_str(s)
+}
+
+fn vec_of_32(a: [u8; 32]) -> Vec<u8> {
+    let out = Vec.new<u8>()
+    for b in a { out.push(b) }
+    out
+}
+
+fn is_digit(b: u8) -> bool { b >= 48 && b <= 57 }
+fn is_upper(b: u8) -> bool { b >= 65 && b <= 90 }
+fn is_lower(b: u8) -> bool { b >= 97 && b <= 122 }
+fn is_alpha(b: u8) -> bool { is_upper(b) || is_lower(b) }
+
+fn has_control(s: str) -> bool {
+    let i: u64 = 0
+    loop {
+        if i >= s.len() { break }
+        let b = s.byte(i)
+        if b < 32 || b == 127 { return true }
+        i = i + 1
+    }
+    false
+}
+
+// Identifiers and references: letters, digits, and - _ . : only.
+fn is_ref_char(b: u8) -> bool {
+    is_alpha(b) || is_digit(b) || b == 45 || b == 95 || b == 46 || b == 58
+}
+
+pub fn is_valid_ref(s: str) -> bool {
+    if s.is_empty() || s.len() > 255 { return false }
+    let i: u64 = 0
+    loop {
+        if i >= s.len() { break }
+        if !is_ref_char(s.byte(i)) { return false }
+        i = i + 1
+    }
+    true
+}
+
+fn ref_error(s: str, what: str) -> str {
+    if is_valid_ref(s) { "" } else { "${what} must be 1-255 chars of [A-Za-z0-9._:-]" }
+}
+
+fn hex_digit(n: u8) -> u8 {
+    if n < 10 { 48 + n } else { 87 + n }
+}
+
+pub fn hex_encode(bs: Vec<u8>) -> str {
+    let buf = std.bytes.Bytes.new()
+    for b in bs {
+        buf.push_byte(hex_digit(b >> 4))
+        buf.push_byte(hex_digit(b & 15))
+    }
+    buf.to_str() ?? ""
+}
+
+fn hex_val(b: u8) -> i64 {
+    if b >= 48 && b <= 57 { (b - 48).to_i64() }
+    else if b >= 97 && b <= 102 { (b - 87).to_i64() }
+    else if b >= 65 && b <= 70 { (b - 55).to_i64() }
+    else { -1 }
+}
+
+pub fn hex_decode(s: str) -> Result<Vec<u8>, str> {
+    if s.len() % 2 != 0 { return .Err("odd hex length") }
+    let out = Vec.new<u8>()
+    let i: u64 = 0
+    loop {
+        if i >= s.len() { break }
+        let hi = hex_val(s.byte(i))
+        let lo = hex_val(s.byte(i + 1))
+        if hi < 0 || lo < 0 { return .Err("invalid hex") }
+        out.push((hi * 16 + lo).to_u8())
+        i = i + 2
+    }
+    .Ok(out)
+}
+
+// Constant-time equality for signatures and secrets. Length itself
+// is not hidden; content comparison does not short-circuit.
+pub fn constant_time_eq(a: Vec<u8>, b: Vec<u8>) -> bool {
+    std.crypto.ct_eq(a, b)
+}
+
+pub fn constant_time_eq_str(a: str, b: str) -> bool {
+    std.crypto.ct_eq(bytes_of(a), bytes_of(b))
+}
+
+pub fn sha256_hex(data: Vec<u8>) -> str {
+    hex_encode(vec_of_32(std.crypto.sha256(data)))
+}
+
+// ---------- Money ----------
+
+// An amount in integer minor units: cents for USD, yen for JPY,
+// fils for KWD. `minor` is signed so credits and adjustments can
+// be represented; checkout and refund amounts are required to be
+// positive by their own constructors.
+pub struct Money {
+    pub minor: i64
+    pub currency: str
+}
+
+// Uppercase three-letter code, or "" when the input is not one.
+pub fn normalize_currency(code: str) -> str {
+    let t = code.trim()
+    if t.len() != 3 { return "" }
+    let buf = std.bytes.Bytes.new()
+    let i: u64 = 0
+    loop {
+        if i >= 3 { break }
+        let b = t.byte(i)
+        if is_upper(b) { buf.push_byte(b) }
+        else if is_lower(b) { buf.push_byte(b - 32) }
+        else { return "" }
+        i = i + 1
+    }
+    buf.to_str() ?? ""
+}
+
+pub fn is_valid_currency(code: str) -> bool {
+    !normalize_currency(code).is_empty()
+}
+
+// Minor units per major unit, as a power of ten, following
+// ISO 4217: zero-decimal and three-decimal currencies are listed,
+// everything else uses two.
+pub fn currency_exponent(code: str) -> u64 {
+    let c = normalize_currency(code)
+    if c == "BIF" || c == "CLP" || c == "DJF" || c == "GNF"
+        || c == "ISK" || c == "JPY" || c == "KMF" || c == "KRW"
+        || c == "PYG" || c == "RWF" || c == "UGX" || c == "VND"
+        || c == "VUV" || c == "XAF" || c == "XOF" || c == "XPF" {
+        return 0
+    }
+    if c == "BHD" || c == "IQD" || c == "JOD" || c == "KWD"
+        || c == "LYD" || c == "OMR" || c == "TND" {
+        return 3
+    }
+    2
+}
+
+pub fn Money.new(minor: i64, currency: str) -> Result<Money, str> {
+    let c = normalize_currency(currency)
+    if c.is_empty() {
+        return .Err("currency must be a three-letter ISO 4217 code")
+    }
+    .Ok(Money { minor: minor, currency: c })
+}
+
+pub fn money(minor: i64, currency: str) -> Result<Money, str> {
+    Money.new(minor, currency)
+}
+
+pub fn Money.zero(currency: str) -> Result<Money, str> {
+    Money.new(0, currency)
+}
+
+pub fn Money.is_zero(m: Money) -> bool { m.minor == 0 }
+pub fn Money.is_positive(m: Money) -> bool { m.minor > 0 }
+pub fn Money.is_negative(m: Money) -> bool { m.minor < 0 }
+
+fn same_currency(a: Money, b: Money) -> Result<(), str> {
+    if normalize_currency(a.currency) != normalize_currency(b.currency) {
+        return .Err("currency mismatch: ${a.currency} vs ${b.currency}")
+    }
+    .Ok(())
+}
+
+fn checked_add(a: i64, b: i64) -> Result<i64, str> {
+    if b > 0 && a > I64_MAX - b { return .Err("amount overflow") }
+    if b < 0 && a < I64_MIN - b { return .Err("amount overflow") }
+    .Ok(a + b)
+}
+
+fn checked_neg(a: i64) -> Result<i64, str> {
+    if a == I64_MIN { return .Err("amount overflow") }
+    .Ok(-a)
+}
+
+fn checked_mul(a: i64, b: i64) -> Result<i64, str> {
+    if a == 0 || b == 0 { return .Ok(0) }
+    if a == I64_MIN || b == I64_MIN {
+        if (a == I64_MIN && b == 1) || (b == I64_MIN && a == 1) {
+            return .Ok(I64_MIN)
+        }
+        return .Err("amount overflow")
+    }
+    if a > 0 {
+        if b > 0 && b > I64_MAX / a { return .Err("amount overflow") }
+        if b < 0 && b < I64_MIN / a { return .Err("amount overflow") }
+    } else {
+        if b > 0 && a < I64_MIN / b { return .Err("amount overflow") }
+        if b < 0 && b < I64_MAX / a { return .Err("amount overflow") }
+    }
+    .Ok(a * b)
+}
+
+pub fn Money.add(a: Money, b: Money) -> Result<Money, str> {
+    let ok = same_currency(a, b)
+    if ok is .Err(m) { return .Err(m.clone()) }
+    match checked_add(a.minor, b.minor) {
+        .Ok(v) => .Ok(Money { minor: v, currency: normalize_currency(a.currency) }),
+        .Err(m) => .Err(m.clone()),
+    }
+}
+
+pub fn Money.sub(a: Money, b: Money) -> Result<Money, str> {
+    let ok = same_currency(a, b)
+    if ok is .Err(m) { return .Err(m.clone()) }
+    let neg = checked_neg(b.minor)
+    if neg is .Err(m) { return .Err(m.clone()) }
+    let n = match neg { .Ok(v) => v, .Err(_) => 0 }
+    match checked_add(a.minor, n) {
+        .Ok(v) => .Ok(Money { minor: v, currency: normalize_currency(a.currency) }),
+        .Err(m) => .Err(m.clone()),
+    }
+}
+
+pub fn Money.neg(m: Money) -> Result<Money, str> {
+    match checked_neg(m.minor) {
+        .Ok(v) => .Ok(Money { minor: v, currency: normalize_currency(m.currency) }),
+        .Err(e) => .Err(e.clone()),
+    }
+}
+
+pub fn Money.mul_int(m: Money, factor: i64) -> Result<Money, str> {
+    match checked_mul(m.minor, factor) {
+        .Ok(v) => .Ok(Money { minor: v, currency: normalize_currency(m.currency) }),
+        .Err(e) => .Err(e.clone()),
+    }
+}
+
+pub fn Money.mul_quantity(m: Money, quantity: u64) -> Result<Money, str> {
+    if quantity > 9223372036854775807 {
+        return .Err("quantity is too large")
+    }
+    m.mul_int(quantity.to_i64())
+}
+
+// -1, 0, or 1. Different currencies are an error, never an order.
+pub fn Money.compare(a: Money, b: Money) -> Result<i64, str> {
+    let ok = same_currency(a, b)
+    if ok is .Err(m) { return .Err(m.clone()) }
+    if a.minor < b.minor { return .Ok(-1) }
+    if a.minor > b.minor { return .Ok(1) }
+    .Ok(0)
+}
+
+pub fn Money.eq(a: Money, b: Money) -> bool {
+    a.minor == b.minor
+        && normalize_currency(a.currency) == normalize_currency(b.currency)
+}
+
+fn magnitude(minor: i64) -> u64 {
+    if minor >= 0 { minor.to_u64() }
+    else { (-(minor + 1)).to_u64() + 1 }
+}
+
+fn pow10(exp: u64) -> u64 {
+    let out: u64 = 1
+    let i: u64 = 0
+    loop {
+        if i >= exp { break }
+        out = out * 10
+        i = i + 1
+    }
+    out
+}
+
+fn pad_left(s: str, width: u64) -> str {
+    let out = s.clone()
+    loop {
+        if out.len() >= width { break }
+        out = "0${out}"
+    }
+    out
+}
+
+// "USD 12.34", "JPY 500", "KWD 1.234", "-USD 0.05".
+pub fn Money.format(m: Money) -> str {
+    let c = normalize_currency(m.currency)
+    let code = if c.is_empty() { m.currency.clone() } else { c }
+    let exp = currency_exponent(code)
+    let mag = magnitude(m.minor)
+    let sign = if m.minor < 0 { "-" } else { "" }
+    if exp == 0 { return "${sign}${code} ${mag}" }
+    let div = pow10(exp)
+    let major = mag / div
+    let frac = pad_left("${mag % div}", exp)
+    "${sign}${code} ${major}.${frac}"
+}
+
+// Parse a decimal amount in major units for a currency, exactly:
+// "12.34" USD is 1234 minor. Extra precision beyond the currency
+// exponent is rejected instead of rounded.
+pub fn money_from_decimal(currency: str, amount: str) -> Result<Money, str> {
+    let c = normalize_currency(currency)
+    if c.is_empty() {
+        return .Err("currency must be a three-letter ISO 4217 code")
+    }
+    let exp = currency_exponent(c)
+    let t = amount.trim()
+    if t.is_empty() { return .Err("amount is empty") }
+    let negative = t.starts_with("-")
+    let body = if negative { t[1..t.len()].clone() } else { t.clone() }
+    if body.is_empty() { return .Err("amount has no digits") }
+    let dot = (try body.find(".")).ok()
+    let int_part = match dot {
+        .Some(idx) => body[0..idx].clone(),
+        .None => body.clone(),
+    }
+    let frac_part = match dot {
+        .Some(idx) => body[idx + 1..body.len()].clone(),
+        .None => "",
+    }
+    if int_part.is_empty() { return .Err("amount has no integer digits") }
+    if dot is .Some(_) && frac_part.is_empty() {
+        return .Err("amount has no fraction digits")
+    }
+    if frac_part.len() > exp {
+        return .Err("amount has more precision than ${c} allows")
+    }
+    let mag: u64 = 0
+    let i: u64 = 0
+    loop {
+        if i >= int_part.len() { break }
+        let b = int_part.byte(i)
+        if !is_digit(b) { return .Err("amount is not a decimal number") }
+        let d = (b - 48).to_u64()
+        if mag > (9223372036854775808 - d) / 10 {
+            return .Err("amount overflow")
+        }
+        mag = mag * 10 + d
+        i = i + 1
+    }
+    // Scale the integer part into minor units, then add the padded
+    // fraction. Both steps stay inside the i64 magnitude bound.
+    let scale = pow10(exp)
+    if mag > 9223372036854775808 / scale {
+        return .Err("amount overflow")
+    }
+    mag = mag * scale
+    let frac_padded = frac_part.clone()
+    loop {
+        if frac_padded.len() >= exp { break }
+        frac_padded = "${frac_padded}0"
+    }
+    let frac_val: u64 = 0
+    let j: u64 = 0
+    loop {
+        if j >= frac_padded.len() { break }
+        let b = frac_padded.byte(j)
+        if !is_digit(b) { return .Err("amount is not a decimal number") }
+        frac_val = frac_val * 10 + (b - 48).to_u64()
+        j = j + 1
+    }
+    if frac_val > 9223372036854775808 - mag {
+        return .Err("amount overflow")
+    }
+    mag = mag + frac_val
+    if negative {
+        if mag == 9223372036854775808 {
+            return .Ok(Money { minor: I64_MIN, currency: c })
+        }
+        return .Ok(Money { minor: -(mag.to_i64()), currency: c })
+    }
+    if mag > 9223372036854775807 { return .Err("amount overflow") }
+    .Ok(Money { minor: mag.to_i64(), currency: c })
+}
+
+// Parse "USD 12.34", "12.34 USD", "-USD 12.34", or "USD -12.34".
+pub fn parse_money(text: str) -> Result<Money, str> {
+    let parts = text.trim().split(" ")
+    let tokens = Vec.new<str>()
+    for p in parts {
+        if !p.is_empty() { tokens.push(p.clone()) }
+    }
+    if tokens.len() != 2 {
+        return .Err("expected an amount and a currency code")
+    }
+    let first = tokens[0]
+    let second = tokens[1]
+    if is_valid_currency(first) {
+        return money_from_decimal(first, second)
+    }
+    if first.starts_with("-") && is_valid_currency(first[1..first.len()]) {
+        let parsed = money_from_decimal(first[1..first.len()], second)
+        return match parsed {
+            .Ok(m) => m.neg(),
+            .Err(e) => .Err(e.clone()),
+        }
+    }
+    if is_valid_currency(second) {
+        return money_from_decimal(second, first)
+    }
+    .Err("expected an amount and a currency code")
+}
+
+// Split into `parts` shares that sum back to the original. The
+// remainder goes one minor unit at a time to the earliest shares.
+pub fn Money.split(m: Money, parts: u64) -> Result<Vec<Money>, str> {
+    if parts == 0 || parts > 10000 {
+        return .Err("parts must be between 1 and 10000")
+    }
+    let n = parts.to_i64()
+    let base = m.minor / n
+    let remainder = m.minor - base * n
+    let step: i64 = if remainder > 0 { 1 } else if remainder < 0 { -1 } else { 0 }
+    let extra = magnitude(remainder)
+    let out = Vec.new<Money>()
+    let i: u64 = 0
+    loop {
+        if i >= parts { break }
+        let share = if i < extra { base + step } else { base }
+        out.push(Money { minor: share, currency: normalize_currency(m.currency) })
+        i = i + 1
+    }
+    .Ok(out)
+}
+
+pub fn sum_money(items: Vec<Money>, currency: str) -> Result<Money, str> {
+    let total = Money.zero(currency)
+    if total is .Err(m) { return .Err(m.clone()) }
+    let acc = match total {
+        .Ok(v) => v,
+        .Err(_) => Money { minor: 0, currency: "USD" },
+    }
+    for item in items {
+        let next = acc.add(item)
+        if next is .Err(m) { return .Err(m.clone()) }
+        acc = match next { .Ok(v) => v, .Err(_) => acc }
+    }
+    .Ok(acc)
+}
+
+// ---------- line items and checkout sessions ----------
+
+pub struct LineItem {
+    pub name: str
+    pub quantity: u64
+    pub unit_amount: Money
+}
+
+pub fn LineItem.new(name: str, quantity: u64, unit_amount: Money) -> Result<LineItem, str> {
+    let item = LineItem {
+        name: name.trim(),
+        quantity: quantity,
+        unit_amount: unit_amount.clone(),
+    }
+    let err = item.validate()
+    if !err.is_empty() { return .Err(err) }
+    .Ok(item)
+}
+
+pub fn LineItem.validate(item: LineItem) -> str {
+    if item.name.trim().is_empty() { return "line item name is empty" }
+    if item.name.len() > 200 { return "line item name is too long" }
+    if has_control(item.name) { return "line item name contains control characters" }
+    if item.quantity == 0 { return "line item quantity must be positive" }
+    if item.quantity > 1000000 { return "line item quantity is too large" }
+    if !is_valid_currency(item.unit_amount.currency) {
+        return "line item currency is invalid"
+    }
+    if item.unit_amount.minor < 0 {
+        return "line item unit amount must not be negative"
+    }
+    ""
+}
+
+pub fn LineItem.total(item: LineItem) -> Result<Money, str> {
+    item.unit_amount.mul_quantity(item.quantity)
+}
+
+pub fn checkout_total(items: Vec<LineItem>) -> Result<Money, str> {
+    if items.is_empty() { return .Err("checkout needs at least one line item") }
+    let currency = normalize_currency(items[0].unit_amount.currency)
+    let totals = Vec.new<Money>()
+    for item in items {
+        let err = item.validate()
+        if !err.is_empty() { return .Err(err) }
+        let total = item.total()
+        if total is .Err(m) { return .Err(m.clone()) }
+        let total_money = match total {
+            .Ok(v) => v.clone(),
+            .Err(_) => Money { minor: 0, currency: currency.clone() },
+        }
+        totals.push(move total_money)
+    }
+    sum_money(totals, currency)
+}
+
+@derive(Copy)
+pub enum CheckoutStatus {
+    Open
+    Complete
+    Expired
+    Canceled
+}
+
+pub fn CheckoutStatus.name(status: CheckoutStatus) -> str {
+    match status {
+        .Open => "open",
+        .Complete => "complete",
+        .Expired => "expired",
+        .Canceled => "canceled",
+    }
+}
+
+pub fn parse_checkout_status(name: str) -> Result<CheckoutStatus, str> {
+    if name == "open" { return .Ok(.Open) }
+    if name == "complete" { return .Ok(.Complete) }
+    if name == "expired" { return .Ok(.Expired) }
+    if name == "canceled" { return .Ok(.Canceled) }
+    .Err("unknown checkout status: ${name}")
+}
+
+fn url_error(url: str, what: str) -> str {
+    if url.is_empty() { return "${what} is empty" }
+    if url.len() > 2048 { return "${what} is too long" }
+    if has_control(url) || url.contains(" ") {
+        return "${what} contains space or control characters"
+    }
+    if url.contains("#") { return "${what} must not contain a fragment" }
+    if url.starts_with("https://") {
+        if url.len() <= 8 { return "${what} has no host" }
+        return ""
+    }
+    if url.starts_with("http://localhost")
+        || url.starts_with("http://127.0.0.1")
+        || url.starts_with("http://[::1]") {
+        return ""
+    }
+    "${what} must use https (http is allowed on loopback only)"
+}
+
+fn metadata_error(metadata: Map<str, str>) -> str {
+    if metadata.len() > 50 { return "metadata holds too many entries" }
+    let err = ""
+    metadata.for_each({ k, v =>
+        if err.is_empty() {
+            if k.is_empty() || k.len() > 64 || has_control(k) {
+                err = "metadata key is invalid"
+            } else if v.len() > 500 || has_control(v) {
+                err = "metadata value is invalid"
+            }
+        }
+    })
+    err
+}
+
+fn clone_metadata(metadata: Map<str, str>) -> Map<str, str> {
+    let out = Map.new<str, str>()
+    metadata.for_each({ k, v => out.insert(k.clone(), v.clone()) })
+    out
+}
+
+pub struct CheckoutSession {
+    pub id: str
+    pub status: CheckoutStatus
+    pub line_items: Vec<LineItem>
+    pub amount_total: Money
+    pub customer_ref: str
+    pub success_url: str
+    pub cancel_url: str
+    pub created_at: i64
+    pub expires_at: i64
+    pub idempotency_key: str
+    pub payment_ref: str
+    pub metadata: Map<str, str>
+}
+
+// Build an open session. The total is computed from the line
+// items, never trusted from the caller.
+pub fn CheckoutSession.new(
+    id: str,
+    line_items: Vec<LineItem>,
+    customer_ref: str,
+    success_url: str,
+    cancel_url: str,
+    created_at: i64,
+    expires_at: i64,
+    idempotency_key: str,
+    metadata: Map<str, str>,
+) -> Result<CheckoutSession, str> {
+    let total = checkout_total(line_items)
+    if total is .Err(m) { return .Err(m.clone()) }
+    let amount_total = match total {
+        .Ok(v) => v,
+        .Err(_) => Money { minor: 0, currency: "USD" },
+    }
+    let session = CheckoutSession {
+        id: id.clone(),
+        status: .Open,
+        line_items: line_items.clone(),
+        amount_total: amount_total,
+        customer_ref: customer_ref.clone(),
+        success_url: success_url.clone(),
+        cancel_url: cancel_url.clone(),
+        created_at: created_at,
+        expires_at: expires_at,
+        idempotency_key: idempotency_key.clone(),
+        payment_ref: "",
+        metadata: clone_metadata(metadata),
+    }
+    let err = session.validate()
+    if !err.is_empty() { return .Err(err) }
+    .Ok(session)
+}
+
+pub fn CheckoutSession.validate(session: CheckoutSession) -> str {
+    let id_err = ref_error(session.id, "checkout session id")
+    if !id_err.is_empty() { return id_err }
+    let total = checkout_total(session.line_items)
+    if total is .Err(m) { return m.clone() }
+    let computed = match total {
+        .Ok(v) => v,
+        .Err(_) => Money { minor: 0, currency: "USD" },
+    }
+    if !computed.eq(session.amount_total) {
+        return "amount_total does not equal the line item total"
+    }
+    if !session.customer_ref.is_empty() {
+        let err = ref_error(session.customer_ref, "customer reference")
+        if !err.is_empty() { return err }
+    }
+    let success_err = url_error(session.success_url, "success_url")
+    if !success_err.is_empty() { return success_err }
+    let cancel_err = url_error(session.cancel_url, "cancel_url")
+    if !cancel_err.is_empty() { return cancel_err }
+    if session.created_at < 0 { return "created_at must not be negative" }
+    if session.expires_at <= session.created_at {
+        return "expires_at must be after created_at"
+    }
+    if session.expires_at - session.created_at > 2592000 {
+        return "checkout session lifetime exceeds 30 days"
+    }
+    if !session.idempotency_key.is_empty()
+        && !is_valid_idempotency_key(session.idempotency_key) {
+        return "idempotency key is invalid"
+    }
+    if !session.payment_ref.is_empty() {
+        let err = ref_error(session.payment_ref, "payment reference")
+        if !err.is_empty() { return err }
+    }
+    metadata_error(session.metadata)
+}
+
+pub fn CheckoutSession.is_open(session: CheckoutSession) -> bool {
+    session.status is .Open
+}
+
+pub fn CheckoutSession.is_terminal(session: CheckoutSession) -> bool {
+    !(session.status is .Open)
+}
+
+pub fn CheckoutSession.is_expired_at(session: CheckoutSession, now: i64) -> bool {
+    session.status is .Open && now >= session.expires_at
+}
+
+// Open -> Complete. A session at or past its expiry cannot be
+// completed; expire it instead. Completion records the payment
+// reference your payment service returned.
+pub fn CheckoutSession.complete(
+    mut session: CheckoutSession,
+    now: i64,
+    payment_ref: str,
+) -> Result<(), str> {
+    if !(session.status is .Open) {
+        return .Err("checkout session is ${session.status.name()}, not open")
+    }
+    if now >= session.expires_at {
+        return .Err("checkout session has expired")
+    }
+    let err = ref_error(payment_ref, "payment reference")
+    if !err.is_empty() { return .Err(err) }
+    session.payment_ref = payment_ref.clone()
+    session.status = .Complete
+    .Ok(())
+}
+
+// Open -> Expired, only once the expiry time has been reached.
+pub fn CheckoutSession.expire(mut session: CheckoutSession, now: i64) -> Result<(), str> {
+    if !(session.status is .Open) {
+        return .Err("checkout session is ${session.status.name()}, not open")
+    }
+    if now < session.expires_at {
+        return .Err("checkout session has not reached its expiry")
+    }
+    session.status = .Expired
+    .Ok(())
+}
+
+// Open -> Canceled. Terminal sessions keep their outcome.
+pub fn CheckoutSession.cancel(mut session: CheckoutSession) -> Result<(), str> {
+    if !(session.status is .Open) {
+        return .Err("checkout session is ${session.status.name()}, not open")
+    }
+    session.status = .Canceled
+    .Ok(())
+}
+
+// Canonical text for fingerprinting a checkout request. Field
+// order is fixed and every value is length-prefixed, so two
+// different requests cannot collide by shifting field boundaries.
+pub fn checkout_fingerprint(session: CheckoutSession) -> str {
+    let fields = Vec.new<str>()
+    fields.push("checkout")
+    fields.push(session.amount_total.format())
+    fields.push(session.customer_ref.clone())
+    fields.push(session.success_url.clone())
+    fields.push(session.cancel_url.clone())
+    for item in session.line_items {
+        fields.push(item.name.clone())
+        fields.push("${item.quantity}")
+        fields.push(item.unit_amount.format())
+    }
+    fingerprint_fields(fields)
+}
+
+// ---------- idempotency ----------
+
+pub fn is_valid_idempotency_key(key: str) -> bool {
+    if key.len() < 8 || key.len() > 255 { return false }
+    let i: u64 = 0
+    loop {
+        if i >= key.len() { break }
+        if !is_ref_char(key.byte(i)) { return false }
+        i = i + 1
+    }
+    true
+}
+
+// SHA-256 over length-prefixed fields, as lowercase hex.
+pub fn fingerprint_fields(fields: Vec<str>) -> str {
+    let canonical = ""
+    for field in fields {
+        canonical = "${canonical}${field.len()}:${field};"
+    }
+    sha256_hex(bytes_of(canonical))
+}
+
+pub fn fingerprint_text(text: str) -> str {
+    sha256_hex(bytes_of(text))
+}
+
+// A stable key for one logical operation: the same scope and
+// fields always derive the same key, so a retry after a crash
+// reuses it instead of starting a second operation. Scope is a
+// short label such as "checkout" or "refund".
+pub fn derive_idempotency_key(scope: str, fields: Vec<str>) -> Result<str, str> {
+    if scope.is_empty() || scope.len() > 32 || !is_valid_ref(scope) {
+        return .Err("scope must be 1-32 chars of [A-Za-z0-9._:-]")
+    }
+    let all = Vec.new<str>()
+    all.push(scope.clone())
+    for field in fields { all.push(field.clone()) }
+    let digest = fingerprint_fields(all)
+    .Ok("${scope}_${digest[0..32]}")
+}
+
+pub enum IdempotencyDecision {
+    Started
+    Replay(str)
+    InProgress
+    Conflict
+}
+
+pub fn IdempotencyDecision.name(decision: IdempotencyDecision) -> str {
+    match decision {
+        .Started => "started",
+        .Replay(_) => "replay",
+        .InProgress => "in_progress",
+        .Conflict => "conflict",
+    }
+}
+
+pub struct IdempotencyRecord {
+    pub key: str
+    pub fingerprint: str
+    pub result_ref: str
+    pub completed: bool
+    pub created_at: i64
+    pub expires_at: i64
+}
+
+pub struct IdempotencyStore {
+    records: Map<str, IdempotencyRecord>
+}
+
+pub fn IdempotencyStore.new() -> IdempotencyStore {
+    IdempotencyStore { records: Map.new<str, IdempotencyRecord>() }
+}
+
+pub fn IdempotencyStore.len(store: IdempotencyStore) -> u64 {
+    store.records.len()
+}
+
+pub fn IdempotencyStore.lookup(
+    store: IdempotencyStore,
+    key: str,
+) -> Option<IdempotencyRecord> {
+    match store.records.lookup(key) {
+        .Some(record) => .Some(record.clone()),
+        .None => .None,
+    }
+}
+
+// Claim a key for a request fingerprint. Outcomes:
+// - Started: this caller owns the operation and must complete or
+//   release the key.
+// - Replay(result_ref): the same request already finished; return
+//   the recorded result instead of repeating the operation.
+// - InProgress: the same request is still being handled.
+// - Conflict: the key was already used for a different request.
+// An expired record is treated as absent and claimed afresh.
+pub fn IdempotencyStore.begin(
+    mut store: IdempotencyStore,
+    key: str,
+    fingerprint: str,
+    now: i64,
+    ttl_seconds: i64,
+) -> Result<IdempotencyDecision, str> {
+    if !is_valid_idempotency_key(key) {
+        return .Err("idempotency key must be 8-255 chars of [A-Za-z0-9._:-]")
+    }
+    if fingerprint.is_empty() || fingerprint.len() > 255
+        || has_control(fingerprint) {
+        return .Err("fingerprint is invalid")
+    }
+    if ttl_seconds <= 0 || ttl_seconds > 2592000 {
+        return .Err("ttl_seconds must be between 1 and 2592000")
+    }
+    let existing = store.records.lookup(key)
+    if existing is .Some(record) && now < record.expires_at {
+        if !constant_time_eq_str(record.fingerprint, fingerprint) {
+            return .Ok(.Conflict)
+        }
+        if record.completed {
+            return .Ok(.Replay(record.result_ref.clone()))
+        }
+        return .Ok(.InProgress)
+    }
+    store.records.insert(key.clone(), IdempotencyRecord {
+        key: key.clone(),
+        fingerprint: fingerprint.clone(),
+        result_ref: "",
+        completed: false,
+        created_at: now,
+        expires_at: now + ttl_seconds,
+    })
+    .Ok(.Started)
+}
+
+// Record the finished operation's result reference under its key.
+pub fn IdempotencyStore.complete(
+    mut store: IdempotencyStore,
+    key: str,
+    result_ref: str,
+) -> Result<(), str> {
+    let err = ref_error(result_ref, "result reference")
+    if !err.is_empty() { return .Err(err) }
+    let existing = store.records.lookup(key)
+    if existing is .None {
+        return .Err("idempotency key is not claimed")
+    }
+    let record = match existing {
+        .Some(v) => v.clone(),
+        .None => return .Err("idempotency key is not claimed"),
+    }
+    if record.completed {
+        if record.result_ref == result_ref { return .Ok(()) }
+        return .Err("idempotency key already completed with another result")
+    }
+    record.result_ref = result_ref.clone()
+    record.completed = true
+    store.records.insert(key.clone(), record)
+    .Ok(())
+}
+
+// Drop a claim whose operation failed before producing a result,
+// so a later retry with the same key can start again. Completed
+// records are kept.
+pub fn IdempotencyStore.release(mut store: IdempotencyStore, key: str) -> bool {
+    let existing = store.records.lookup(key)
+    if existing is .Some(record) && !record.completed {
+        store.records.remove(key)
+        return true
+    }
+    false
+}
+
+// Remove expired records; returns how many were removed.
+pub fn IdempotencyStore.prune(mut store: IdempotencyStore, now: i64) -> u64 {
+    let expired = Vec.new<str>()
+    store.records.for_each({ k, record =>
+        if now >= record.expires_at { expired.push(k.clone()) }
+    })
+    for key in expired { store.records.remove(key) }
+    expired.len()
+}
+
+// ---------- webhooks ----------
+
+pub struct WebhookSignature {
+    pub timestamp: i64
+    pub signatures: Vec<str>
+}
+
+// Parse a signature header of the form
+// "t=<unix seconds>,v1=<hex>[,v1=<hex>...]". Extra fields are
+// ignored so senders can add fields without breaking receivers;
+// several v1 values support secret rotation.
+pub fn parse_webhook_header(header: str) -> Result<WebhookSignature, str> {
+    if header.is_empty() || header.len() > 4096 {
+        return .Err("webhook signature header is invalid")
+    }
+    if has_control(header) {
+        return .Err("webhook signature header contains control characters")
+    }
+    let timestamp: i64 = -1
+    let signatures = Vec.new<str>()
+    for raw_part in header.split(",") {
+        let part = raw_part.trim()
+        if part.is_empty() { continue }
+        let eq = (try part.find("=")).ok()
+        if eq is .None {
+            return .Err("webhook signature header field has no '='")
+        }
+        let idx = match eq { .Some(v) => v, .None => 0 }
+        let name = part[0..idx].trim()
+        let value = part[idx + 1..part.len()].trim()
+        if name == "t" {
+            if timestamp >= 0 {
+                return .Err("webhook signature header repeats the timestamp")
+            }
+            if value.is_empty() || value.len() > 19 {
+                return .Err("webhook timestamp is invalid")
+            }
+            let i: u64 = 0
+            loop {
+                if i >= value.len() { break }
+                if !is_digit(value.byte(i)) {
+                    return .Err("webhook timestamp is invalid")
+                }
+                i = i + 1
+            }
+            let parsed = (try std.num.parse_i64(value)).ok()
+            if parsed is .None {
+                return .Err("webhook timestamp is invalid")
+            }
+            timestamp = parsed ?? -1
+        } else if name == "v1" {
+            if value.is_empty() {
+                return .Err("webhook signature value is empty")
+            }
+            signatures.push(value.clone())
+            if signatures.len() > 8 {
+                return .Err("webhook signature header holds too many signatures")
+            }
+        }
+    }
+    if timestamp < 0 {
+        return .Err("webhook signature header has no timestamp")
+    }
+    if signatures.is_empty() {
+        return .Err("webhook signature header has no v1 signature")
+    }
+    .Ok(WebhookSignature { timestamp: timestamp, signatures: signatures })
+}
+
+fn webhook_mac(secret: Vec<u8>, timestamp: i64, payload: Vec<u8>) -> Vec<u8> {
+    let signed = bytes_of("${timestamp}.")
+    for b in payload { signed.push(b) }
+    vec_of_32(std.crypto.hmac_sha256(secret, signed))
+}
+
+fn secret_error(secret: Vec<u8>) -> str {
+    if secret.len() < 16 {
+        return "webhook secret must be at least 16 bytes"
+    }
+    if secret.len() > 1024 {
+        return "webhook secret is too long"
+    }
+    ""
+}
+
+// Produce a signature header for a payload. Useful for senders
+// and for tests; receivers only need verify_webhook.
+pub fn sign_webhook(
+    secret: str,
+    timestamp: i64,
+    payload: str,
+) -> Result<str, str> {
+    sign_webhook_bytes(bytes_of(secret), timestamp, bytes_of(payload))
+}
+
+pub fn sign_webhook_bytes(
+    secret: Vec<u8>,
+    timestamp: i64,
+    payload: Vec<u8>,
+) -> Result<str, str> {
+    let err = secret_error(secret)
+    if !err.is_empty() { return .Err(err) }
+    if timestamp < 0 { return .Err("timestamp must not be negative") }
+    let mac = webhook_mac(secret, timestamp, payload)
+    .Ok("t=${timestamp},v1=${hex_encode(mac)}")
+}
+
+// Verify a webhook delivery and return its signed timestamp.
+// The MAC covers "<timestamp>.<raw payload bytes>", so pass the
+// exact bytes received, before any JSON parsing or re-encoding.
+// Comparison is constant-time, and the timestamp must sit inside
+// the replay window: |now - timestamp| <= tolerance_seconds.
+pub fn verify_webhook(
+    secret: str,
+    header: str,
+    payload: str,
+    now: i64,
+    tolerance_seconds: i64,
+) -> Result<i64, str> {
+    verify_webhook_bytes(bytes_of(secret), header, bytes_of(payload), now, tolerance_seconds)
+}
+
+pub fn verify_webhook_bytes(
+    secret: Vec<u8>,
+    header: str,
+    payload: Vec<u8>,
+    now: i64,
+    tolerance_seconds: i64,
+) -> Result<i64, str> {
+    let err = secret_error(secret)
+    if !err.is_empty() { return .Err(err) }
+    if tolerance_seconds < 0
+        || tolerance_seconds > MAX_WEBHOOK_TOLERANCE_SECONDS {
+        return .Err("tolerance_seconds must be between 0 and 3600")
+    }
+    let parsed = parse_webhook_header(header)
+    if parsed is .Err(m) { return .Err(m.clone()) }
+    let signature = match parsed {
+        .Ok(v) => v,
+        .Err(_) => WebhookSignature { timestamp: 0, signatures: [] },
+    }
+    let drift = if now >= signature.timestamp {
+        now - signature.timestamp
+    } else {
+        signature.timestamp - now
+    }
+    if drift > tolerance_seconds {
+        return .Err("webhook timestamp is outside the replay window")
+    }
+    let expected = webhook_mac(secret, signature.timestamp, payload)
+    let matched = false
+    for candidate in signature.signatures {
+        let decoded = hex_decode(candidate)
+        let presented = match decoded {
+            .Ok(v) => v,
+            .Err(_) => Vec.new<u8>(),
+        }
+        // Compare every candidate, including malformed ones, so
+        // the work done does not reveal which value was close.
+        if constant_time_eq(expected, presented) && presented.len() == 32 {
+            matched = true
+        }
+    }
+    if !matched {
+        return .Err("webhook signature does not match")
+    }
+    .Ok(signature.timestamp)
+}
+
+pub struct WebhookEvent {
+    pub id: str
+    pub event_type: str
+    pub created_at: i64
+    pub payload: str
+}
+
+pub fn WebhookEvent.new(
+    id: str,
+    event_type: str,
+    created_at: i64,
+    payload: str,
+) -> Result<WebhookEvent, str> {
+    let event = WebhookEvent {
+        id: id.clone(),
+        event_type: event_type.clone(),
+        created_at: created_at,
+        payload: payload.clone(),
+    }
+    let err = event.validate()
+    if !err.is_empty() { return .Err(err) }
+    .Ok(event)
+}
+
+pub fn WebhookEvent.validate(event: WebhookEvent) -> str {
+    let id_err = ref_error(event.id, "event id")
+    if !id_err.is_empty() { return id_err }
+    if event.event_type.is_empty() || event.event_type.len() > 128
+        || has_control(event.event_type) || event.event_type.contains(" ") {
+        return "event type is invalid"
+    }
+    if event.created_at < 0 { return "event created_at must not be negative" }
+    if event.payload.len() > 1048576 { return "event payload is too large" }
+    ""
+}
+
+fn json_top_keys(json: str) -> Vec<str> {
+    let cur = std.json.Cursor.new(bytes_of(json))
+    let keys = Vec.new<str>()
+    loop {
+        let f = (try cur.next_field()).ok() ?? .None
+        if f is .None { break }
+        let fld = match f { .Some(v) => v, .None => break }
+        let kn = (try fld.key_str()).ok() ?? ""
+        keys.push(kn)
+    }
+    keys
+}
+
+// Parse the envelope of a verified payload: a JSON object with
+// string "id" and "type" fields and an integer "created" (or
+// "created_at") field. The raw payload is kept on the event so
+// the caller can read the rest with its own JSON handling.
+// Verify the signature first; never parse-then-trust.
+pub fn parse_webhook_event(payload: str) -> Result<WebhookEvent, str> {
+    if payload.is_empty() || payload.len() > 1048576 {
+        return .Err("webhook payload size is invalid")
+    }
+    let doc = (try std.json.Doc.parse(payload)).ok()
+    if doc is .None { return .Err("webhook payload is not valid JSON") }
+    let d = match doc { .Some(v) => v, .None => return .Err("webhook payload is not valid JSON") }
+    if !(d.root().kind() is .Object) {
+        return .Err("webhook payload must be a JSON object")
+    }
+    let keys = json_top_keys(payload)
+    let i: u64 = 0
+    loop {
+        if i >= keys.len() { break }
+        let j = i + 1
+        loop {
+            if j >= keys.len() { break }
+            if keys[i] == keys[j] {
+                return .Err("webhook payload repeats a top-level key")
+            }
+            j = j + 1
+        }
+        i = i + 1
+    }
+    if !keys.contains("id") || !keys.contains("type") {
+        return .Err("webhook payload needs id and type fields")
+    }
+    let id_cur = std.json.Cursor.new(bytes_of(payload))
+    let id = (try id_cur.opt_str("id")).ok() ?? .None
+    if id is .None { return .Err("webhook id must be a string") }
+    let type_cur = std.json.Cursor.new(bytes_of(payload))
+    let event_type = (try type_cur.opt_str("type")).ok() ?? .None
+    if event_type is .None { return .Err("webhook type must be a string") }
+    let created_at: i64 = 0
+    if keys.contains("created") || keys.contains("created_at") {
+        let field = if keys.contains("created") { "created" } else { "created_at" }
+        let created_cur = std.json.Cursor.new(bytes_of(payload))
+        let created = (try created_cur.opt_i64(field)).ok() ?? .None
+        if created is .None {
+            return .Err("webhook ${field} must be an integer")
+        }
+        created_at = created ?? 0
+    }
+    WebhookEvent.new(id ?? "", event_type ?? "", created_at, payload)
+}
+
+// Duplicate-delivery guard: the first sighting of an event id
+// returns true and records it; repeats inside the retention
+// window return false. Pair with signature verification: check
+// the signature, then this store, then handle the event.
+pub struct EventStore {
+    seen: Map<str, i64>
+}
+
+pub fn EventStore.new() -> EventStore {
+    EventStore { seen: Map.new<str, i64>() }
+}
+
+pub fn EventStore.len(store: EventStore) -> u64 {
+    store.seen.len()
+}
+
+pub fn EventStore.check_and_mark(
+    mut store: EventStore,
+    event_id: str,
+    now: i64,
+    retention_seconds: i64,
+) -> Result<bool, str> {
+    let err = ref_error(event_id, "event id")
+    if !err.is_empty() { return .Err(err) }
+    if retention_seconds <= 0 || retention_seconds > 2592000 {
+        return .Err("retention_seconds must be between 1 and 2592000")
+    }
+    let existing = store.seen.lookup(event_id)
+    if existing is .Some(expires_at) && now < expires_at {
+        return .Ok(false)
+    }
+    store.seen.insert(event_id.clone(), now + retention_seconds)
+    .Ok(true)
+}
+
+pub fn EventStore.prune(mut store: EventStore, now: i64) -> u64 {
+    let expired = Vec.new<str>()
+    store.seen.for_each({ k, expires_at =>
+        if now >= expires_at { expired.push(k.clone()) }
+    })
+    for key in expired { store.seen.remove(key) }
+    expired.len()
+}
+
+// ---------- refunds ----------
+
+@derive(Copy)
+pub enum RefundStatus {
+    Pending
+    Succeeded
+    Failed
+    Canceled
+}
+
+pub fn RefundStatus.name(status: RefundStatus) -> str {
+    match status {
+        .Pending => "pending",
+        .Succeeded => "succeeded",
+        .Failed => "failed",
+        .Canceled => "canceled",
+    }
+}
+
+pub fn parse_refund_status(name: str) -> Result<RefundStatus, str> {
+    if name == "pending" { return .Ok(.Pending) }
+    if name == "succeeded" { return .Ok(.Succeeded) }
+    if name == "failed" { return .Ok(.Failed) }
+    if name == "canceled" { return .Ok(.Canceled) }
+    .Err("unknown refund status: ${name}")
+}
+
+pub struct Refund {
+    pub id: str
+    pub payment_ref: str
+    pub amount: Money
+    pub reason: str
+    pub status: RefundStatus
+    pub created_at: i64
+    pub idempotency_key: str
+}
+
+pub fn Refund.new(
+    id: str,
+    payment_ref: str,
+    amount: Money,
+    reason: str,
+    created_at: i64,
+    idempotency_key: str,
+) -> Result<Refund, str> {
+    let refund = Refund {
+        id: id.clone(),
+        payment_ref: payment_ref.clone(),
+        amount: amount.clone(),
+        reason: reason.trim(),
+        status: .Pending,
+        created_at: created_at,
+        idempotency_key: idempotency_key.clone(),
+    }
+    let err = refund.validate()
+    if !err.is_empty() { return .Err(err) }
+    .Ok(refund)
+}
+
+pub fn Refund.validate(refund: Refund) -> str {
+    let id_err = ref_error(refund.id, "refund id")
+    if !id_err.is_empty() { return id_err }
+    let payment_err = ref_error(refund.payment_ref, "payment reference")
+    if !payment_err.is_empty() { return payment_err }
+    if !is_valid_currency(refund.amount.currency) {
+        return "refund currency is invalid"
+    }
+    if refund.amount.minor <= 0 {
+        return "refund amount must be positive"
+    }
+    if refund.reason.len() > 200 || has_control(refund.reason) {
+        return "refund reason is invalid"
+    }
+    if refund.created_at < 0 { return "refund created_at must not be negative" }
+    if !refund.idempotency_key.is_empty()
+        && !is_valid_idempotency_key(refund.idempotency_key) {
+        return "idempotency key is invalid"
+    }
+    ""
+}
+
+pub fn Refund.is_terminal(refund: Refund) -> bool {
+    !(refund.status is .Pending)
+}
+
+// Pending -> Succeeded / Failed / Canceled. A settled refund
+// keeps its outcome; record corrections as new refunds.
+pub fn Refund.mark_succeeded(mut refund: Refund) -> Result<(), str> {
+    if !(refund.status is .Pending) {
+        return .Err("refund is ${refund.status.name()}, not pending")
+    }
+    refund.status = .Succeeded
+    .Ok(())
+}
+
+pub fn Refund.mark_failed(mut refund: Refund) -> Result<(), str> {
+    if !(refund.status is .Pending) {
+        return .Err("refund is ${refund.status.name()}, not pending")
+    }
+    refund.status = .Failed
+    .Ok(())
+}
+
+pub fn Refund.cancel(mut refund: Refund) -> Result<(), str> {
+    if !(refund.status is .Pending) {
+        return .Err("refund is ${refund.status.name()}, not pending")
+    }
+    refund.status = .Canceled
+    .Ok(())
+}
+
+// Tracks every refund against one captured payment and refuses
+// any that would push the reserved total (pending + succeeded)
+// past the captured amount. Failed and canceled refunds release
+// their reservation.
+pub struct RefundLedger {
+    pub payment_ref: str
+    pub captured: Money
+    refunds: Vec<Refund>
+}
+
+pub fn RefundLedger.new(payment_ref: str, captured: Money) -> Result<RefundLedger, str> {
+    let err = ref_error(payment_ref, "payment reference")
+    if !err.is_empty() { return .Err(err) }
+    if !is_valid_currency(captured.currency) {
+        return .Err("captured currency is invalid")
+    }
+    if captured.minor <= 0 {
+        return .Err("captured amount must be positive")
+    }
+    .Ok(RefundLedger {
+        payment_ref: payment_ref.clone(),
+        captured: Money {
+            minor: captured.minor,
+            currency: normalize_currency(captured.currency),
+        },
+        refunds: Vec.new<Refund>(),
+    })
+}
+
+pub fn RefundLedger.refunds(ledger: RefundLedger) -> Vec<Refund> {
+    ledger.refunds.clone()
+}
+
+fn ledger_total(ledger: RefundLedger, include_pending: bool) -> Money {
+    let total: i64 = 0
+    for refund in ledger.refunds {
+        let counts = refund.status is .Succeeded
+            || (include_pending && refund.status is .Pending)
+        if counts { total = total + refund.amount.minor }
+    }
+    Money { minor: total, currency: ledger.captured.currency.clone() }
+}
+
+// Succeeded refunds only.
+pub fn RefundLedger.refunded_total(ledger: RefundLedger) -> Money {
+    ledger_total(ledger, false)
+}
+
+// Pending plus succeeded: the amount no longer available.
+pub fn RefundLedger.reserved_total(ledger: RefundLedger) -> Money {
+    ledger_total(ledger, true)
+}
+
+pub fn RefundLedger.refundable_amount(ledger: RefundLedger) -> Money {
+    let reserved = ledger.reserved_total()
+    Money {
+        minor: ledger.captured.minor - reserved.minor,
+        currency: ledger.captured.currency.clone(),
+    }
+}
+
+pub fn RefundLedger.is_fully_refunded(ledger: RefundLedger) -> bool {
+    ledger.refunded_total().minor == ledger.captured.minor
+}
+
+// Add a pending refund. Rejects a different payment, a currency
+// change, a repeated refund id, an idempotency key already used
+// for a different amount, and any amount beyond what remains
+// refundable.
+pub fn RefundLedger.add(mut ledger: RefundLedger, refund: Refund) -> Result<(), str> {
+    let err = refund.validate()
+    if !err.is_empty() { return .Err(err) }
+    if refund.payment_ref != ledger.payment_ref {
+        return .Err("refund belongs to a different payment")
+    }
+    if !(refund.status is .Pending) {
+        return .Err("only a pending refund can be added to the ledger")
+    }
+    if normalize_currency(refund.amount.currency) != ledger.captured.currency {
+        return .Err("refund currency does not match the captured currency")
+    }
+    for existing in ledger.refunds {
+        if existing.id == refund.id {
+            return .Err("refund id is already in the ledger")
+        }
+        if !refund.idempotency_key.is_empty()
+            && existing.idempotency_key == refund.idempotency_key
+            && existing.amount.minor != refund.amount.minor {
+            return .Err("idempotency key was used for a different refund amount")
+        }
+    }
+    if refund.amount.minor > ledger.refundable_amount().minor {
+        return .Err("refund exceeds the refundable amount")
+    }
+    ledger.refunds.push(refund.clone())
+    .Ok(())
+}
+
+// Settle a refund already in the ledger by id.
+pub fn RefundLedger.settle(
+    mut ledger: RefundLedger,
+    refund_id: str,
+    outcome: RefundStatus,
+) -> Result<(), str> {
+    if outcome is .Pending {
+        return .Err("a refund cannot settle back to pending")
+    }
+    let i: u64 = 0
+    loop {
+        if i >= ledger.refunds.len() { break }
+        if ledger.refunds[i].id == refund_id {
+            let refund = ledger.refunds[i].clone()
+            let result: Result<(), str> = match outcome {
+                .Succeeded => refund.mark_succeeded(),
+                .Failed => refund.mark_failed(),
+                .Canceled => refund.cancel(),
+                .Pending => .Err("a refund cannot settle back to pending"),
+            }
+            if result is .Err(m) { return .Err(m.clone()) }
+            ledger.refunds[i] = refund
+            return .Ok(())
+        }
+        i = i + 1
+    }
+    .Err("refund id is not in the ledger")
+}

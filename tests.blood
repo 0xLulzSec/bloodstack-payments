@@ -1,0 +1,576 @@
+namespace bloodstack_payments
+
+fn usd(minor: i64) -> Money {
+    Money { minor: minor, currency: "USD" }
+}
+
+fn sample_items() -> Vec<LineItem> {
+    [
+        LineItem { name: "Notebook", quantity: 2, unit_amount: usd(1250) },
+        LineItem { name: "Pen", quantity: 1, unit_amount: usd(499) },
+    ]
+}
+
+fn sample_session() -> CheckoutSession {
+    let result = CheckoutSession.new(
+        "cs_1001",
+        sample_items(),
+        "cust_42",
+        "https://shop.example.com/success",
+        "https://shop.example.com/cancel",
+        1000,
+        2800,
+        "checkout_order-1001",
+        Map.new<str, str>(),
+    )
+    match result {
+        .Ok(v) => v,
+        .Err(m) => {
+            assert m == ""
+            CheckoutSession {
+                id: "cs_bad",
+                status: .Open,
+                line_items: sample_items(),
+                amount_total: usd(2999),
+                customer_ref: "",
+                success_url: "https://shop.example.com/success",
+                cancel_url: "https://shop.example.com/cancel",
+                created_at: 1000,
+                expires_at: 2800,
+                idempotency_key: "",
+                payment_ref: "",
+                metadata: Map.new<str, str>(),
+            }
+        }
+    }
+}
+
+test "currency normalization and exponents" {
+    assert normalize_currency("usd") == "USD"
+    assert normalize_currency(" IdR ") == "IDR"
+    assert normalize_currency("US") == ""
+    assert normalize_currency("US1") == ""
+    assert normalize_currency("USDD") == ""
+    assert is_valid_currency("EUR")
+    assert !is_valid_currency("EURO")
+    assert currency_exponent("USD") == 2
+    assert currency_exponent("IDR") == 2
+    assert currency_exponent("JPY") == 0
+    assert currency_exponent("KRW") == 0
+    assert currency_exponent("KWD") == 3
+    assert currency_exponent("BHD") == 3
+}
+
+test "money construction rejects bad currency" {
+    assert Money.new(100, "usd") is .Ok(_)
+    assert Money.new(100, "US") is .Err(_)
+    assert Money.new(100, "") is .Err(_)
+    let m = match Money.new(100, "usd") {
+        .Ok(v) => v,
+        .Err(_) => usd(0),
+    }
+    assert m.currency == "USD"
+    assert m.minor == 100
+}
+
+test "money arithmetic is integer and currency checked" {
+    let a = usd(1250)
+    let b = usd(499)
+    assert match a.add(b) { .Ok(v) => v.minor == 1749, .Err(_) => false }
+    assert match a.sub(b) { .Ok(v) => v.minor == 751, .Err(_) => false }
+    assert match a.mul_int(3) { .Ok(v) => v.minor == 3750, .Err(_) => false }
+    assert match a.mul_quantity(2) { .Ok(v) => v.minor == 2500, .Err(_) => false }
+    assert match a.neg() { .Ok(v) => v.minor == -1250, .Err(_) => false }
+    let eur = Money { minor: 100, currency: "EUR" }
+    assert a.add(eur) is .Err(_)
+    assert a.sub(eur) is .Err(_)
+    assert a.compare(eur) is .Err(_)
+    assert match a.compare(b) { .Ok(v) => v == 1, .Err(_) => false }
+    assert match b.compare(a) { .Ok(v) => v == -1, .Err(_) => false }
+    assert match a.compare(usd(1250)) { .Ok(v) => v == 0, .Err(_) => false }
+    assert a.eq(usd(1250))
+    assert !a.eq(eur)
+    assert usd(0).is_zero()
+    assert usd(1).is_positive()
+    assert usd(-1).is_negative()
+}
+
+test "money arithmetic overflow is an error, not a wrap" {
+    let big = usd(9223372036854775807)
+    assert big.add(usd(1)) is .Err(_)
+    assert big.mul_int(2) is .Err(_)
+    let small = usd(-9223372036854775807 - 1)
+    assert small.sub(usd(1)) is .Err(_)
+    assert small.neg() is .Err(_)
+    assert small.mul_int(-1) is .Err(_)
+    assert match small.mul_int(1) {
+        .Ok(v) => v.minor == -9223372036854775807 - 1,
+        .Err(_) => false,
+    }
+}
+
+test "money formatting follows the currency exponent" {
+    assert usd(1234).format() == "USD 12.34"
+    assert usd(5).format() == "USD 0.05"
+    assert usd(0).format() == "USD 0.00"
+    assert usd(-1234).format() == "-USD 12.34"
+    assert Money { minor: 500, currency: "JPY" }.format() == "JPY 500"
+    assert Money { minor: -500, currency: "JPY" }.format() == "-JPY 500"
+    assert Money { minor: 1234, currency: "KWD" }.format() == "KWD 1.234"
+    assert Money { minor: 40, currency: "KWD" }.format() == "KWD 0.040"
+    assert Money { minor: 150000, currency: "IDR" }.format() == "IDR 1500.00"
+}
+
+test "money parsing is exact and rejects extra precision" {
+    assert match parse_money("USD 12.34") {
+        .Ok(v) => v.minor == 1234 && v.currency == "USD",
+        .Err(_) => false,
+    }
+    assert match parse_money("12.34 USD") { .Ok(v) => v.minor == 1234, .Err(_) => false }
+    assert match parse_money("-USD 12.34") { .Ok(v) => v.minor == -1234, .Err(_) => false }
+    assert match parse_money("USD -12.34") { .Ok(v) => v.minor == -1234, .Err(_) => false }
+    assert match parse_money("usd 12.3") { .Ok(v) => v.minor == 1230, .Err(_) => false }
+    assert match parse_money("JPY 500") { .Ok(v) => v.minor == 500, .Err(_) => false }
+    assert match parse_money("KWD 1.234") { .Ok(v) => v.minor == 1234, .Err(_) => false }
+    assert parse_money("USD 12.345") is .Err(_)
+    assert parse_money("JPY 500.0") is .Err(_)
+    assert parse_money("USD 1,234.00") is .Err(_)
+    assert parse_money("USD") is .Err(_)
+    assert parse_money("12.34") is .Err(_)
+    assert parse_money("USD abc") is .Err(_)
+    assert parse_money("USD .5") is .Err(_)
+    assert parse_money("USD 5.") is .Err(_)
+    assert parse_money("") is .Err(_)
+    // Format then parse round-trips.
+    let original = usd(-98765)
+    assert match parse_money(original.format()) {
+        .Ok(v) => v.eq(original),
+        .Err(_) => false,
+    }
+}
+
+test "money split sums back to the original" {
+    let shares = match usd(100).split(3) {
+        .Ok(v) => v,
+        .Err(_) => Vec.new<Money>(),
+    }
+    assert shares.len() == 3
+    assert shares[0].minor == 34
+    assert shares[1].minor == 33
+    assert shares[2].minor == 33
+    let negative = match usd(-100).split(3) {
+        .Ok(v) => v,
+        .Err(_) => Vec.new<Money>(),
+    }
+    assert negative[0].minor == -34
+    assert negative[1].minor == -33
+    assert usd(100).split(0) is .Err(_)
+    assert match sum_money(shares, "USD") {
+        .Ok(v) => v.minor == 100,
+        .Err(_) => false,
+    }
+    assert sum_money([usd(1), Money { minor: 1, currency: "EUR" }], "USD") is .Err(_)
+}
+
+test "checkout total comes from line items" {
+    assert match checkout_total(sample_items()) {
+        .Ok(v) => v.minor == 2999 && v.currency == "USD",
+        .Err(_) => false,
+    }
+    assert checkout_total(Vec.new<LineItem>()) is .Err(_)
+    let mixed: Vec<LineItem> = [
+        LineItem { name: "A", quantity: 1, unit_amount: usd(100) },
+        LineItem {
+            name: "B",
+            quantity: 1,
+            unit_amount: Money { minor: 100, currency: "EUR" },
+        },
+    ]
+    assert checkout_total(mixed) is .Err(_)
+    assert LineItem.new("", 1, usd(100)) is .Err(_)
+    assert LineItem.new("A", 0, usd(100)) is .Err(_)
+    assert LineItem.new("A", 1, usd(-100)) is .Err(_)
+    assert LineItem.new("A", 2, usd(100)) is .Ok(_)
+}
+
+test "checkout session lifecycle" {
+    let session = sample_session()
+    assert session.status is .Open
+    assert session.amount_total.minor == 2999
+    assert session.is_open()
+    assert !session.is_terminal()
+    assert !session.is_expired_at(2799)
+    assert session.is_expired_at(2800)
+    assert session.complete(1500, "pay_1001") is .Ok(())
+    assert session.status is .Complete
+    assert session.payment_ref == "pay_1001"
+    assert session.is_terminal()
+    // Terminal sessions refuse further transitions.
+    assert session.complete(1501, "pay_1002") is .Err(_)
+    assert session.cancel() is .Err(_)
+    assert session.expire(9999) is .Err(_)
+}
+
+test "checkout session expiry and cancel guards" {
+    let expiring = sample_session()
+    assert expiring.expire(2799) is .Err(_)
+    assert expiring.complete(2800, "pay_late") is .Err(_)
+    assert expiring.expire(2800) is .Ok(())
+    assert expiring.status is .Expired
+
+    let canceled = sample_session()
+    assert canceled.cancel() is .Ok(())
+    assert canceled.status is .Canceled
+    assert canceled.complete(1200, "pay_1001") is .Err(_)
+
+    let no_ref = sample_session()
+    assert no_ref.complete(1200, "") is .Err(_)
+    assert no_ref.status is .Open
+}
+
+test "checkout session validation" {
+    let bad_url = CheckoutSession.new(
+        "cs_1", sample_items(), "",
+        "http://shop.example.com/success",
+        "https://shop.example.com/cancel",
+        1000, 2800, "", Map.new<str, str>(),
+    )
+    assert bad_url is .Err(_)
+    let loopback = CheckoutSession.new(
+        "cs_1", sample_items(), "",
+        "http://localhost:3000/success",
+        "http://127.0.0.1:3000/cancel",
+        1000, 2800, "", Map.new<str, str>(),
+    )
+    assert loopback is .Ok(_)
+    let bad_window = CheckoutSession.new(
+        "cs_1", sample_items(), "",
+        "https://shop.example.com/success",
+        "https://shop.example.com/cancel",
+        2800, 1000, "", Map.new<str, str>(),
+    )
+    assert bad_window is .Err(_)
+    let bad_id = CheckoutSession.new(
+        "cs 1", sample_items(), "",
+        "https://shop.example.com/success",
+        "https://shop.example.com/cancel",
+        1000, 2800, "", Map.new<str, str>(),
+    )
+    assert bad_id is .Err(_)
+    let bad_key = CheckoutSession.new(
+        "cs_1", sample_items(), "",
+        "https://shop.example.com/success",
+        "https://shop.example.com/cancel",
+        1000, 2800, "short", Map.new<str, str>(),
+    )
+    assert bad_key is .Err(_)
+    assert parse_checkout_status("open") is .Ok(.Open)
+    assert parse_checkout_status("complete") is .Ok(.Complete)
+    assert parse_checkout_status("pending") is .Err(_)
+    assert CheckoutStatus.name(.Canceled) == "canceled"
+}
+
+test "idempotency key validation and derivation" {
+    assert is_valid_idempotency_key("checkout_order-1001")
+    assert !is_valid_idempotency_key("short")
+    assert !is_valid_idempotency_key("has space in it")
+    assert !is_valid_idempotency_key("")
+    let a = derive_idempotency_key("checkout", ["order-1001", "USD 29.99"])
+    let b = derive_idempotency_key("checkout", ["order-1001", "USD 29.99"])
+    let c = derive_idempotency_key("checkout", ["order-1002", "USD 29.99"])
+    assert a is .Ok(_)
+    assert match (a, b) {
+        (.Ok(x), .Ok(y)) => x == y && x.starts_with("checkout_")
+            && is_valid_idempotency_key(x),
+        _ => false,
+    }
+    assert match (a, c) {
+        (.Ok(x), .Ok(y)) => x != y,
+        _ => false,
+    }
+    assert derive_idempotency_key("", ["x"]) is .Err(_)
+    assert derive_idempotency_key("bad scope", ["x"]) is .Err(_)
+    // Field boundaries cannot be shifted to forge a collision.
+    assert fingerprint_fields(["ab", "c"]) != fingerprint_fields(["a", "bc"])
+    assert fingerprint_fields(["a", "b"]) == fingerprint_fields(["a", "b"])
+}
+
+test "idempotency store distinguishes start replay progress conflict" {
+    let store = IdempotencyStore.new()
+    let key = "checkout_order-1001"
+    let fp = fingerprint_fields(["checkout", "order-1001"])
+    assert store.begin(key, fp, 1000, 3600) is .Ok(.Started)
+    // Same key and request while the first attempt runs.
+    assert store.begin(key, fp, 1001, 3600) is .Ok(.InProgress)
+    // Same key, different request.
+    let other = fingerprint_fields(["checkout", "order-9999"])
+    assert store.begin(key, other, 1001, 3600) is .Ok(.Conflict)
+    assert store.complete(key, "cs_1001") is .Ok(())
+    // A retry now replays the recorded result.
+    let replay = store.begin(key, fp, 1002, 3600)
+    assert replay is .Ok(.Replay("cs_1001"))
+    assert store.begin(key, other, 1002, 3600) is .Ok(.Conflict)
+    // Completing again with the same result is harmless; a
+    // different result is refused.
+    assert store.complete(key, "cs_1001") is .Ok(())
+    assert store.complete(key, "cs_other") is .Err(_)
+    assert store.len() == 1
+}
+
+test "idempotency store release expiry and prune" {
+    let store = IdempotencyStore.new()
+    let key = "refund_order-1001"
+    let fp = fingerprint_text("refund order-1001")
+    assert store.begin(key, fp, 1000, 60) is .Ok(.Started)
+    assert store.release(key)
+    assert store.len() == 0
+    assert store.begin(key, fp, 1001, 60) is .Ok(.Started)
+    // After the ttl the record is treated as absent.
+    assert store.begin(key, fp, 2000, 60) is .Ok(.Started)
+    assert store.complete(key, "ref_1") is .Ok(())
+    assert !store.release(key)
+    assert store.prune(3000) == 1
+    assert store.len() == 0
+    assert store.begin("short", fp, 1000, 60) is .Err(_)
+    assert store.begin(key, "", 1000, 60) is .Err(_)
+    assert store.begin(key, fp, 1000, 0) is .Err(_)
+    assert store.complete("never_claimed_key", "ref_1") is .Err(_)
+}
+
+test "webhook sign and verify round trip" {
+    let secret = "whsec_test_secret_0123456789"
+    let payload = "{\"id\":\"evt_1\",\"type\":\"checkout_session.completed\",\"created\":1000}"
+    let header = match sign_webhook(secret, 1000, payload) {
+        .Ok(v) => v,
+        .Err(_) => "",
+    }
+    assert header.starts_with("t=1000,v1=")
+    assert header.len() == 10 + 64
+    assert verify_webhook(secret, header, payload, 1000, 300) is .Ok(1000)
+    assert verify_webhook(secret, header, payload, 1300, 300) is .Ok(1000)
+    assert verify_webhook(secret, header, payload, 700, 300) is .Ok(1000)
+}
+
+test "webhook verification rejects tampering and wrong secret" {
+    let secret = "whsec_test_secret_0123456789"
+    let payload = "{\"id\":\"evt_1\",\"type\":\"checkout_session.completed\",\"created\":1000}"
+    let header = match sign_webhook(secret, 1000, payload) {
+        .Ok(v) => v,
+        .Err(_) => "",
+    }
+    let tampered = "{\"id\":\"evt_1\",\"type\":\"checkout_session.completed\",\"created\":1001}"
+    assert verify_webhook(secret, header, tampered, 1000, 300) is .Err(_)
+    assert verify_webhook("whsec_other_secret_012345678", header, payload, 1000, 300) is .Err(_)
+    // A forged all-zero signature of the right length fails.
+    let forged = "t=1000,v1=0000000000000000000000000000000000000000000000000000000000000000"
+    assert verify_webhook(secret, forged, payload, 1000, 300) is .Err(_)
+    // Malformed signature values fail closed.
+    assert verify_webhook(secret, "t=1000,v1=nothex", payload, 1000, 300) is .Err(_)
+    assert verify_webhook(secret, "t=1000,v1=abcd", payload, 1000, 300) is .Err(_)
+    assert verify_webhook(secret, "", payload, 1000, 300) is .Err(_)
+    assert verify_webhook(secret, "v1=abcd", payload, 1000, 300) is .Err(_)
+    assert verify_webhook("short", header, payload, 1000, 300) is .Err(_)
+    assert sign_webhook("short", 1000, payload) is .Err(_)
+}
+
+test "webhook replay window is enforced both ways" {
+    let secret = "whsec_test_secret_0123456789"
+    let payload = "{\"id\":\"evt_1\"}"
+    let header = match sign_webhook(secret, 1000, payload) {
+        .Ok(v) => v,
+        .Err(_) => "",
+    }
+    assert verify_webhook(secret, header, payload, 1301, 300) is .Err(_)
+    assert verify_webhook(secret, header, payload, 699, 300) is .Err(_)
+    assert verify_webhook(secret, header, payload, 1000, 0) is .Ok(1000)
+    assert verify_webhook(secret, header, payload, 1001, 0) is .Err(_)
+    assert verify_webhook(secret, header, payload, 1000, -1) is .Err(_)
+    assert verify_webhook(secret, header, payload, 1000, 3601) is .Err(_)
+}
+
+test "webhook header parsing and secret rotation" {
+    let secret = "whsec_test_secret_0123456789"
+    let payload = "{\"id\":\"evt_1\"}"
+    let header = match sign_webhook(secret, 1000, payload) {
+        .Ok(v) => v,
+        .Err(_) => "",
+    }
+    let parsed = parse_webhook_header(header)
+    assert match parsed {
+        .Ok(v) => v.timestamp == 1000 && v.signatures.len() == 1,
+        .Err(_) => false,
+    }
+    // During rotation a sender may present two signatures; either
+    // matching value verifies.
+    let rotated = "${header},v1=0000000000000000000000000000000000000000000000000000000000000000"
+    assert verify_webhook(secret, rotated, payload, 1000, 300) is .Ok(1000)
+    let with_extra = "${header},v0=ignored"
+    assert verify_webhook(secret, with_extra, payload, 1000, 300) is .Ok(1000)
+    assert parse_webhook_header("t=1000,t=1001,v1=abcd") is .Err(_)
+    assert parse_webhook_header("t=soon,v1=abcd") is .Err(_)
+    assert parse_webhook_header("t=1000") is .Err(_)
+    assert parse_webhook_header("nonsense") is .Err(_)
+}
+
+test "webhook signature matches an independent hmac vector" {
+    // HMAC-SHA256 key "key" over the classic quick-brown-fox text,
+    // checked through the byte-level helpers this package exposes.
+    let mac = std.crypto.hmac_sha256(
+        bytes_of("key"),
+        bytes_of("The quick brown fox jumps over the lazy dog"),
+    )
+    let out = Vec.new<u8>()
+    for b in mac { out.push(b) }
+    assert hex_encode(out)
+        == "f7bc83f430538424b13298e6aa6fb143ef4d59a14946175997479dbc2d1a3cd8"
+    assert constant_time_eq_str("abc", "abc")
+    assert !constant_time_eq_str("abc", "abd")
+    assert !constant_time_eq_str("abc", "abcd")
+}
+
+test "webhook event parsing" {
+    let payload = "{\"id\":\"evt_1\",\"type\":\"refund.succeeded\",\"created\":1234,\"data\":{\"refund\":\"ref_1\"}}"
+    let event = parse_webhook_event(payload)
+    assert match event {
+        .Ok(e) => e.id == "evt_1" && e.event_type == "refund.succeeded"
+            && e.created_at == 1234 && e.payload == payload,
+        .Err(_) => false,
+    }
+    let alias = parse_webhook_event(
+        "{\"id\":\"evt_2\",\"type\":\"checkout.expired\",\"created_at\":55}",
+    )
+    assert match alias { .Ok(e) => e.created_at == 55, .Err(_) => false }
+    assert parse_webhook_event("not json") is .Err(_)
+    assert parse_webhook_event("[1,2]") is .Err(_)
+    assert parse_webhook_event("{\"type\":\"x\"}") is .Err(_)
+    assert parse_webhook_event("{\"id\":7,\"type\":\"x\"}") is .Err(_)
+    assert parse_webhook_event("{\"id\":\"evt_1\",\"id\":\"evt_2\",\"type\":\"x\"}") is .Err(_)
+    assert parse_webhook_event("{\"id\":\"evt 1\",\"type\":\"x\"}") is .Err(_)
+}
+
+test "event store detects duplicate deliveries" {
+    let store = EventStore.new()
+    assert store.check_and_mark("evt_1", 1000, 86400) is .Ok(true)
+    assert store.check_and_mark("evt_1", 1001, 86400) is .Ok(false)
+    assert store.check_and_mark("evt_2", 1001, 86400) is .Ok(true)
+    assert store.len() == 2
+    // After retention the id may be seen again.
+    assert store.check_and_mark("evt_1", 1000 + 86400, 86400) is .Ok(true)
+    assert store.prune(1000 + 86400 + 1) == 1
+    assert store.check_and_mark("bad id", 1000, 60) is .Err(_)
+    assert store.check_and_mark("evt_3", 1000, 0) is .Err(_)
+}
+
+test "refund model lifecycle" {
+    let refund = match Refund.new(
+        "ref_1", "pay_1001", usd(499), "requested_by_customer",
+        2000, "refund_order-1001_pen",
+    ) {
+        .Ok(v) => v,
+        .Err(_) => Refund {
+            id: "ref_bad",
+            payment_ref: "pay_1001",
+            amount: usd(499),
+            reason: "",
+            status: .Pending,
+            created_at: 2000,
+            idempotency_key: "",
+        },
+    }
+    assert refund.status is .Pending
+    assert !refund.is_terminal()
+    assert refund.mark_succeeded() is .Ok(())
+    assert refund.status is .Succeeded
+    assert refund.is_terminal()
+    assert refund.mark_failed() is .Err(_)
+    assert refund.cancel() is .Err(_)
+
+    assert Refund.new("ref_2", "pay_1001", usd(0), "", 2000, "") is .Err(_)
+    assert Refund.new("ref_2", "pay_1001", usd(-5), "", 2000, "") is .Err(_)
+    assert Refund.new("", "pay_1001", usd(5), "", 2000, "") is .Err(_)
+    assert Refund.new("ref_2", "", usd(5), "", 2000, "") is .Err(_)
+    assert parse_refund_status("succeeded") is .Ok(.Succeeded)
+    assert parse_refund_status("processing") is .Err(_)
+    assert RefundStatus.name(.Failed) == "failed"
+}
+
+test "refund ledger caps cumulative refunds at the capture" {
+    let ledger = match RefundLedger.new("pay_1001", usd(2999)) {
+        .Ok(v) => v,
+        .Err(_) => RefundLedger {
+            payment_ref: "pay_bad",
+            captured: usd(2999),
+            refunds: Vec.new<Refund>(),
+        },
+    }
+    assert ledger.refundable_amount().minor == 2999
+    let first = match Refund.new("ref_1", "pay_1001", usd(2000), "", 2000, "refund_a_key_1") {
+        .Ok(v) => v,
+        .Err(_) => Refund {
+            id: "ref_bad", payment_ref: "pay_1001", amount: usd(1),
+            reason: "", status: .Pending, created_at: 0, idempotency_key: "",
+        },
+    }
+    assert ledger.add(first) is .Ok(())
+    // Pending refunds reserve their amount.
+    assert ledger.reserved_total().minor == 2000
+    assert ledger.refunded_total().minor == 0
+    assert ledger.refundable_amount().minor == 999
+
+    let too_much = match Refund.new("ref_2", "pay_1001", usd(1000), "", 2001, "refund_b_key_2") {
+        .Ok(v) => v,
+        .Err(_) => first.clone(),
+    }
+    assert ledger.add(too_much) is .Err(_)
+
+    let rest = match Refund.new("ref_2", "pay_1001", usd(999), "", 2001, "refund_b_key_2") {
+        .Ok(v) => v,
+        .Err(_) => first.clone(),
+    }
+    assert ledger.add(rest) is .Ok(())
+    assert ledger.refundable_amount().minor == 0
+    assert ledger.settle("ref_1", .Succeeded) is .Ok(())
+    assert ledger.settle("ref_2", .Succeeded) is .Ok(())
+    assert ledger.refunded_total().minor == 2999
+    assert ledger.is_fully_refunded()
+    assert ledger.settle("ref_1", .Failed) is .Err(_)
+    assert ledger.settle("ref_unknown", .Succeeded) is .Err(_)
+}
+
+test "refund ledger releases failed refunds and guards identity" {
+    let ledger = match RefundLedger.new("pay_1001", usd(1000)) {
+        .Ok(v) => v,
+        .Err(_) => RefundLedger {
+            payment_ref: "pay_bad",
+            captured: usd(1000),
+            refunds: Vec.new<Refund>(),
+        },
+    }
+    let refund = match Refund.new("ref_1", "pay_1001", usd(1000), "", 2000, "refund_full_key") {
+        .Ok(v) => v,
+        .Err(_) => Refund {
+            id: "ref_bad", payment_ref: "pay_1001", amount: usd(1),
+            reason: "", status: .Pending, created_at: 0, idempotency_key: "",
+        },
+    }
+    assert ledger.add(refund) is .Ok(())
+    assert ledger.add(refund) is .Err(_)
+    let wrong_payment = match Refund.new("ref_9", "pay_other", usd(1), "", 2000, "") {
+        .Ok(v) => v,
+        .Err(_) => refund.clone(),
+    }
+    assert ledger.add(wrong_payment) is .Err(_)
+    let wrong_currency = match Refund.new(
+        "ref_9", "pay_1001", Money { minor: 1, currency: "EUR" }, "", 2000, "",
+    ) {
+        .Ok(v) => v,
+        .Err(_) => refund.clone(),
+    }
+    assert ledger.add(wrong_currency) is .Err(_)
+    // A failed refund frees the full amount again.
+    assert ledger.settle("ref_1", .Failed) is .Ok(())
+    assert ledger.refundable_amount().minor == 1000
+    assert !ledger.is_fully_refunded()
+    assert RefundLedger.new("pay_1", usd(0)) is .Err(_)
+    assert RefundLedger.new("", usd(100)) is .Err(_)
+}

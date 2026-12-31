@@ -1,0 +1,127 @@
+namespace bloodstack_payments
+
+// Example: build a checkout session, claim an idempotency key,
+// verify a signed webhook delivery, and record a partial refund.
+// No network calls and no real charge: this is the local model
+// layer an application wraps around its payment service.
+
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let now: i64 = 1767225600
+    let items: Vec<LineItem> = [
+        LineItem {
+            name: "Notebook",
+            quantity: 2,
+            unit_amount: Money { minor: 1250, currency: "USD" },
+        },
+        LineItem {
+            name: "Pen",
+            quantity: 1,
+            unit_amount: Money { minor: 499, currency: "USD" },
+        },
+    ]
+    let key = match derive_idempotency_key("checkout", ["order-1001", "USD 29.99"]) {
+        .Ok(v) => v,
+        .Err(_) => "checkout_example_key",
+    }
+    let session_result = CheckoutSession.new(
+        "cs_example_1001",
+        items,
+        "cust_42",
+        "https://shop.example.com/checkout/success",
+        "https://shop.example.com/checkout/cancel",
+        now,
+        now + 1800,
+        key,
+        Map.new<str, str>(),
+    )
+    let session = match session_result {
+        .Ok(v) => v,
+        .Err(m) => {
+            std.sys.Stdio.write_out("checkout error: ${m}\n")?
+            return
+        }
+    }
+    std.sys.Stdio.write_out("session ${session.id}: ${session.amount_total.format()} (${session.status.name()})\n")?
+    std.sys.Stdio.write_out("idempotency key: ${key}\n")?
+
+    let store = IdempotencyStore.new()
+    let fingerprint = checkout_fingerprint(session)
+    let first = store.begin(key, fingerprint, now, DEFAULT_IDEMPOTENCY_TTL_SECONDS)
+    std.sys.Stdio.write_out("first attempt: ${decision_name(first)}\n")?
+    let completed = store.complete(key, session.id)
+    if completed is .Err(m) {
+        std.sys.Stdio.write_out("complete error: ${m}\n")?
+    }
+    let retry = store.begin(key, fingerprint, now + 5, DEFAULT_IDEMPOTENCY_TTL_SECONDS)
+    std.sys.Stdio.write_out("retry after crash: ${decision_name(retry)}\n")?
+
+    let done = session.complete(now + 60, "pay_example_1001")
+    if done is .Err(m) {
+        std.sys.Stdio.write_out("complete session error: ${m}\n")?
+    }
+    std.sys.Stdio.write_out("session status: ${session.status.name()}\n")?
+
+    let secret = "whsec_example_secret_0123456789"
+    let payload = "{\"id\":\"evt_1001\",\"type\":\"checkout_session.completed\",\"created\":${now + 60},\"data\":{\"session\":\"cs_example_1001\"}}"
+    let header = match sign_webhook(secret, now + 60, payload) {
+        .Ok(v) => v,
+        .Err(_) => "",
+    }
+    let verified = verify_webhook(
+        secret, header, payload, now + 65, DEFAULT_WEBHOOK_TOLERANCE_SECONDS,
+    )
+    match verified {
+        .Ok(ts) => std.sys.Stdio.write_out("webhook verified at ${ts}\n")?,
+        .Err(m) => std.sys.Stdio.write_out("webhook rejected: ${m}\n")?,
+    }
+    let event = parse_webhook_event(payload)
+    match event {
+        .Ok(e) => std.sys.Stdio.write_out("event ${e.id}: ${e.event_type}\n")?,
+        .Err(m) => std.sys.Stdio.write_out("event parse error: ${m}\n")?,
+    }
+
+    let ledger_result = RefundLedger.new("pay_example_1001", session.amount_total)
+    let ledger = match ledger_result {
+        .Ok(v) => v,
+        .Err(m) => {
+            std.sys.Stdio.write_out("ledger error: ${m}\n")?
+            return
+        }
+    }
+    let refund_result = Refund.new(
+        "ref_example_1",
+        "pay_example_1001",
+        Money { minor: 499, currency: "USD" },
+        "requested_by_customer",
+        now + 3600,
+        "refund_order-1001_pen",
+    )
+    match refund_result {
+        .Ok(refund) => {
+            let added = ledger.add(refund)
+            if added is .Err(m) {
+                std.sys.Stdio.write_out("refund error: ${m}\n")?
+            }
+            let settled = ledger.settle("ref_example_1", .Succeeded)
+            if settled is .Err(m) {
+                std.sys.Stdio.write_out("settle error: ${m}\n")?
+            }
+        }
+        .Err(m) => std.sys.Stdio.write_out("refund error: ${m}\n")?,
+    }
+    std.sys.Stdio.write_out("refunded: ${ledger.refunded_total().format()}\n")?
+    std.sys.Stdio.write_out("still refundable: ${ledger.refundable_amount().format()}\n")?
+    let price = match parse_money("USD 12.34") {
+        .Ok(v) => v,
+        .Err(_) => Money { minor: 0, currency: "USD" },
+    }
+    std.sys.Stdio.write_out("parsed price: ${price.format()} (${price.minor} minor)\n")?
+}
+
+fn decision_name(result: Result<IdempotencyDecision, str>) -> str {
+    match result {
+        .Ok(.Replay(ref)) => "replay of ${ref}",
+        .Ok(decision) => decision.name(),
+        .Err(m) => "error: ${m}",
+    }
+}

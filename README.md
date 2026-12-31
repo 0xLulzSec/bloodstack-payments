@@ -1,0 +1,236 @@
+# bloodstack-payments
+
+A provider-agnostic payment core in **pure Blood Lang**: integer
+minor-unit money, checkout sessions, HMAC webhook verification
+with a replay window, idempotency keys, and refunds.
+
+This package performs no network I/O and moves no money. It holds
+the models and rules that stay the same whichever payment service
+an application uses, so the service-specific code stays a thin
+adapter at the edge: send the request, store the references,
+verify the webhook, settle the refund.
+
+## Install
+
+```bash
+blood pkg add github:0xLulzSec/bloodstack-payments@v0.1.0 --name bloodstack_payments
+```
+
+Or vendor the package and add it as a path dependency in
+`package.blood`. It has no dependencies beyond the Blood standard
+library.
+
+## Quick start
+
+```blood
+namespace app
+
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let now: i64 = 1767225600
+    let items: Vec<bloodstack_payments.LineItem> = [
+        bloodstack_payments.LineItem {
+            name: "Notebook",
+            quantity: 2,
+            unit_amount: bloodstack_payments.Money { minor: 1250, currency: "USD" },
+        },
+    ]
+    let key = match bloodstack_payments.derive_idempotency_key(
+        "checkout", ["order-1001", "USD 25.00"],
+    ) {
+        .Ok(v) => v,
+        .Err(_) => "checkout_order-1001",
+    }
+    let session = bloodstack_payments.CheckoutSession.new(
+        "cs_1001",
+        items,
+        "cust_42",
+        "https://shop.example.com/checkout/success",
+        "https://shop.example.com/checkout/cancel",
+        now,
+        now + 1800,
+        key,
+        Map.new<str, str>(),
+    )
+    match session {
+        .Ok(s) => std.sys.Stdio.write_out("${s.id}: ${s.amount_total.format()}\n")?,
+        .Err(m) => std.sys.Stdio.write_out("error: ${m}\n")?,
+    }
+}
+```
+
+`blood run` in this package root runs a fuller example: a checkout
+session, an idempotency claim and replay, a verified webhook, and
+a partial refund.
+
+## Money
+
+Amounts are integer minor units plus an ISO 4217 currency code.
+Money never passes through floating point.
+
+```blood
+let price = bloodstack_payments.Money { minor: 1234, currency: "USD" }
+price.format()                       // "USD 12.34"
+bloodstack_payments.parse_money("USD 12.34")    // 1234 minor
+bloodstack_payments.parse_money("JPY 500")      // 500 minor
+bloodstack_payments.parse_money("KWD 1.234")    // 1234 minor
+bloodstack_payments.money_from_decimal("USD", "12.3")  // 1230 minor
+```
+
+- `currency_exponent` follows ISO 4217: zero-decimal currencies
+  such as JPY and KRW, three-decimal currencies such as KWD and
+  BHD, and two decimals for the rest.
+- Parsing is exact. Precision beyond the currency exponent is an
+  error, never a silent rounding, and thousands separators are
+  refused.
+- `add`, `sub`, `neg`, `mul_int`, `mul_quantity`, and `compare`
+  return `Result<Money, str>`: a currency change or an overflow
+  is an error, never a wrap.
+- `split(parts)` divides an amount into shares that sum back to
+  the original, with the remainder going one minor unit at a time
+  to the earliest shares.
+- `sum_money(items, currency)` totals a list in one currency.
+
+## Checkout sessions
+
+`CheckoutSession.new` computes `amount_total` from the line items
+instead of trusting a caller-supplied total, and validates ids,
+references, URLs, the expiry window, the idempotency key, and
+metadata.
+
+| Field | Meaning |
+|---|---|
+| `id` | your session reference |
+| `status` | `open`, `complete`, `expired`, or `canceled` |
+| `line_items` | name, quantity, and unit amount per item |
+| `amount_total` | computed line-item total |
+| `customer_ref` | optional customer reference |
+| `success_url` / `cancel_url` | https return URLs; http is allowed on loopback only |
+| `created_at` / `expires_at` | unix seconds; lifetime up to 30 days |
+| `idempotency_key` | optional key for the creation request |
+| `payment_ref` | payment reference recorded on completion |
+| `metadata` | up to 50 short string entries |
+
+Lifecycle transitions are guarded:
+
+- `complete(now, payment_ref)` moves open to complete, and
+  refuses at or past expiry.
+- `expire(now)` moves open to expired once expiry is reached.
+- `cancel()` moves open to canceled.
+- Terminal sessions refuse every further transition.
+
+`checkout_fingerprint(session)` produces a stable request
+fingerprint for idempotency checks.
+
+## Webhooks
+
+Signature headers use the form `t=<unix seconds>,v1=<hex>`, where
+the signature is HMAC-SHA256 over `<timestamp>.<raw payload>`
+with your webhook secret.
+
+```blood
+let verified = bloodstack_payments.verify_webhook(
+    secret,
+    header,
+    raw_payload,
+    now,
+    bloodstack_payments.DEFAULT_WEBHOOK_TOLERANCE_SECONDS,
+)
+```
+
+- Pass the exact payload bytes received, before any JSON parsing
+  or re-encoding. `verify_webhook_bytes` takes `Vec<u8>` for
+  payloads that are not text.
+- Comparison is constant-time through `std.crypto.ct_eq`, and
+  every presented signature is compared, including malformed
+  ones.
+- The timestamp must sit inside the replay window:
+  `|now - timestamp| <= tolerance_seconds`. The default tolerance
+  is 300 seconds; the accepted range is 0 to 3600.
+- Several `v1` values may be presented, so a sender can rotate
+  secrets with an overlap period. Extra header fields are
+  ignored.
+- Secrets shorter than 16 bytes are refused. Use a long random
+  secret per endpoint.
+- `sign_webhook` produces a header for senders and tests.
+- `parse_webhook_event` reads the envelope of a verified payload:
+  string `id` and `type`, integer `created` (or `created_at`),
+  with the raw payload kept on the event. Verify first, then
+  parse.
+- `EventStore.check_and_mark(event_id, now, retention)` returns
+  true on first sighting and false for a repeat delivery inside
+  the retention window, so handlers can run exactly once per
+  event even when deliveries repeat.
+
+## Idempotency
+
+Keys are 8 to 255 characters of `[A-Za-z0-9._:-]`.
+`derive_idempotency_key(scope, fields)` builds a stable key from
+a scope label and request fields, so a retry after a crash
+derives the same key instead of starting a second operation.
+`fingerprint_fields` hashes length-prefixed fields, so field
+boundaries cannot be shifted to forge a collision.
+
+`IdempotencyStore` models the claim lifecycle:
+
+| `begin(key, fingerprint, now, ttl)` outcome | Meaning |
+|---|---|
+| `Started` | this caller owns the operation |
+| `Replay(result_ref)` | the same request already finished; return the recorded result |
+| `InProgress` | the same request is still being handled |
+| `Conflict` | the key was already used for a different request |
+
+`complete(key, result_ref)` records the outcome, `release(key)`
+drops an unfinished claim so a retry can start again, and
+`prune(now)` removes expired records. Fingerprints are compared
+in constant time.
+
+## Refunds
+
+`Refund.new` requires a positive amount and validates its ids,
+reason, and idempotency key. A refund starts `pending` and
+settles to `succeeded`, `failed`, or `canceled`; settled refunds
+keep their outcome.
+
+`RefundLedger` tracks every refund against one captured payment:
+
+- Pending and succeeded refunds reserve their amount, so
+  `refundable_amount()` is the captured amount minus the
+  reserved total.
+- Adding a refund beyond the refundable amount is refused, as
+  are a repeated refund id, a currency change, a refund for a
+  different payment, and an idempotency key reused for a
+  different amount.
+- `settle(refund_id, outcome)` settles a ledger refund; failed
+  and canceled refunds release their reservation.
+- `refunded_total()`, `reserved_total()`, and
+  `is_fully_refunded()` report the ledger state.
+
+## Scope and responsibilities
+
+- No network I/O, no real charges, and no card data. Collect
+  payment details through your payment service's hosted fields
+  or redirect flow, and keep only references in these models.
+- The stores are in-memory reference semantics. Persist sessions,
+  idempotency records, seen event ids, and refunds in your own
+  database, with a uniqueness constraint on idempotency keys and
+  event ids so concurrent processes agree.
+- Time is explicit: callers pass unix seconds wherever a decision
+  depends on it.
+- Amounts are bounded by signed 64-bit minor units; arithmetic
+  past that bound is an error.
+- This code is unaudited. Review it before handling real orders.
+
+## Development
+
+```bash
+blood check
+blood test    # 24 tests
+cd examples && blood run     # checkout, idempotency replay, webhook, refund example
+```
+
+Requires Blood 0.0.28+. Blood is pre-alpha; APIs may change with
+the language.
+
+## License
+
+MIT.
