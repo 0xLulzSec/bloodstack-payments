@@ -154,7 +154,9 @@ unique id -- a provider session id, or
 `new_checkout_session_id()` (32 bytes of operating-system
 randomness as `cs_<hex>`; `checkout_session_id_from_entropy`
 is the pure form for caller-supplied entropy of 16-64 bytes,
-degenerate near-repeated-pattern, sequential, or
+degenerate near-repeated-pattern, sequential, algebraic
+(including letter-value rules modulo 26), separator-grouped,
+digits-only, hex-only under 32 characters, or
 small-alphabet entropy refused) -- enforce
 uniqueness where sessions are stored, and
 bind the session to the authenticated customer in your own layer
@@ -201,16 +203,20 @@ Lifecycle transitions are guarded:
 `checkout_fingerprint(session)` produces a stable request
 fingerprint for idempotency checks. It covers the session id,
 total, customer, return URLs, expiry, the session's own
-idempotency key, line items, and metadata (in sorted key
-order), so the same key presented with different metadata, a
-different expiry, or a different session idempotency key
-conflicts instead of replaying the first session. The domain
-tag is `checkout-v3`; a fingerprint stored under `checkout-v2`
-does not match, so an in-progress claim fingerprinted before
-the change conflicts (fails closed) instead of replaying. Line item names fingerprint in their
-canonical trimmed form, so a hand-built or deserialized
-session with a padded name replays the stored session instead
-of conflicting into a second checkout. Amounts fingerprint in
+idempotency key, line items (as a sorted multiset, so
+presentation order does not matter), and metadata (in
+sorted key order), so the same key presented with
+different metadata, a different expiry, or a different
+session idempotency key conflicts instead of replaying
+the first session, while the same items reordered replay.
+The domain tag is `checkout-v4`; a fingerprint stored
+under `checkout-v3` does not match, so an in-progress
+claim fingerprinted before the change conflicts (fails
+closed) instead of replaying. Line item names fingerprint
+in their canonical trimmed form, so a hand-built or
+deserialized session with a padded name replays the
+stored session instead of conflicting into a second
+checkout. Amounts fingerprint in
 their `format` spelling, except an invalid currency, which
 fingerprints as its raw code: the `???` placeholder is a
 display redaction, and hashing it would collapse every
@@ -288,9 +294,19 @@ let verified = bloodstack_payments.verify_webhook(
   twice with a few bytes changed), a sequential run (one
   constant byte-to-byte difference fitting at least three
   steps in four, such as the alphabet-plus-digits
-  placeholder), or a tiny alphabet (at most eight distinct
-  bytes whose capacity is under 128 bits, such as 32 bytes
-  over two symbols). Use a long random secret per endpoint.
+  placeholder), an algebraic sequence (a quadratic,
+  Fibonacci, or geometric rule fitting at least three
+  steps in four, over bytes modulo 256 or over
+  case-folded letter values modulo 26), a
+  separator-grouped form of any of these (the stripped
+  form is judged by the same checks), a digits-only
+  secret of at most 38 digits or a hex-only secret under
+  32 characters (known classes under 128 bits however
+  irregular -- 16 hex characters carry only about 64
+  bits), or a tiny
+  alphabet (at most eight distinct bytes whose capacity is
+  under 128 bits, such as 32 bytes over two symbols). Use a
+  long random secret per endpoint.
 - `sign_webhook` produces a header for senders and tests.
 - `parse_webhook_event` reads the envelope of a verified payload:
   string `id` and `type`, and a required positive integer
@@ -386,7 +402,11 @@ boundaries cannot be shifted to forge a collision.
 
 `IdempotencyStore.new(secret)` takes a secret of at least 32
 bytes from your secret manager (a near-repetition of a
-pattern at most half its length, a sequential run, or a tiny
+pattern at most half its length, a sequential run, an
+algebraic sequence (bytes modulo 256 or letters modulo
+26), a separator-grouped form of any refused shape, a
+digits-only secret of at most 38 digits, a hex-only
+secret under 32 characters, or a tiny
 alphabet under 128 bits of capacity is refused as degenerate,
 however long; the same check guards `EventStore`). It keys
 the lease tokens below,
@@ -500,9 +520,12 @@ cannot be raised after refunds have been recorded against it:
   `RefundAddOutcome`: `Added(refund)` for a new reservation the
   caller may execute, or `Replay(refund)` when the key was
   already recorded with the same refund fingerprint (payment,
-  amount with currency, and reason; the refund id and timestamp
-  are excluded, so a retry that mints a fresh id still
-  replays). A replay reserves nothing again, whatever state the
+  amount with currency, reason, and the refund's own
+  idempotency key under the `refund-v2` tag; the refund id and
+  timestamp are excluded, so a retry that mints a fresh id
+  under the same key still replays, while a refund whose key
+  was mutated after creation no longer matches a fingerprint
+  stored at creation). A replay reserves nothing again, whatever state the
   recorded refund settled into, and it is answered before the
   status, payment, currency, id, and refundable-cap checks, so
   a retry rebuilt from a settled record -- or one that consumed
@@ -582,7 +605,7 @@ Dispute webhook events parse through the generic envelope.
 
 ```bash
 blood check
-blood test    # 89 tests
+blood test    # 92 tests
 cd examples && blood run     # checkout, idempotency replay, webhook, refund example
 ```
 
