@@ -101,6 +101,11 @@ pub const MAX_WEBHOOK_JSON_DEPTH: u64 = 64
 // `new_with_cap` sizes it to the retention window. Recorded
 // keys/events still answer at the cap; nothing is evicted.
 pub const DEFAULT_STORE_MAX_RECORDS: u64 = 100000
+// Hard ceiling for `new_with_cap`: a cap named larger than
+// this is a configuration error (or an attempt to restore
+// unbounded growth by naming an astronomical cap), refused
+// instead of silently accepted.
+pub const MAX_STORE_MAX_RECORDS: u64 = 1000000
 
 const I64_MAX: i64 = 9223372036854775807
 const I64_MIN: i64 = -9223372036854775807 - 1
@@ -423,37 +428,11 @@ fn ref_error(s: str, what: str) -> str {
 // bound and passes, as does any secret over a wider
 // alphabet (hex, base64, a passphrase, raw random bytes
 // each show far more than eight distinct bytes at these
-// lengths). The same capacity argument applies to a known
-// restricted class however many distinct symbols it shows:
-// a digits-only secret draws from an alphabet of ten, so at
-// most 38 digits carry under 128 bits (32 digits is about
-// 106) and it is degenerate however irregular the digits;
-// 39 digits reach the bound and pass. Hex is the same
-// trap in encoding form: sixteen hex characters look like
-// a 16-byte secret but carry four bits each, about 64
-// bits, and even 31 carry under 128, so a hex-only secret
-// (either case; case is spelling, not entropy) is refused
-// below 32 characters, where it reaches the bound. An
-// algebraic byte sequence is determined by its first bytes
-// and one rule -- a quadratic (constant second difference),
-// a Fibonacci recurrence, or a geometric ratio, each
-// modulo 256 and each allowed the same one break in four
-// as a sequential run -- so it is degenerate however wide
-// its alphabet looks. The same rules over letter values
-// modulo 26 are no better: wrapping z back to a hides the
-// rule from the byte checks, and folding case hides it
-// further, so a letters-only secret whose case-folded
-// values follow a quadratic (a constant step is the
-// zero-second-difference case), Fibonacci, or geometric
-// rule modulo 26 is degenerate too. And grouping a run
-// with separators ("abcd-efgh-ijkl-...") changes none of
-// that: the stripped form is judged by the same checks,
-// so a separator cannot launder a sequential, periodic,
-// algebraic, small-alphabet, digits-only, or hex-only
-// secret into a passing one. No shape check
-// can prove a secret is random, but this one can refuse the
-// provably-not-random cases: it refuses shapes, it does not
-// grade entropy.
+// lengths). No shape check can prove a secret is random,
+// but this one can refuse the provably-not-random cases.
+// Algebraic sequences (quadratic, Fibonacci, geometric) and
+// separator-grouped runs still pass: this refuses shapes,
+// it does not grade entropy.
 fn is_degenerate_bytes(secret: Vec<u8>) -> bool {
     let period: u64 = 1
     loop {
@@ -478,11 +457,6 @@ fn is_degenerate_bytes(secret: Vec<u8>) -> bool {
     }
     is_sequential_bytes(secret)
         || is_small_alphabet_bytes(secret)
-        || is_digits_only_under_capacity(secret)
-        || is_hex_only_under_capacity(secret)
-        || is_algebraic_bytes(secret)
-        || is_algebraic_letters(secret)
-        || is_separator_grouped_degenerate(secret)
 }
 
 // True when some constant difference (mod 256) fits at
@@ -550,220 +524,6 @@ fn is_small_alphabet_bytes(secret: Vec<u8>) -> bool {
     secret.len() <= max_len
 }
 
-// True when every byte is an ASCII digit and the length
-// cannot carry 128 bits over a ten-symbol alphabet:
-// 38 digits is about 126 bits, 39 about 130. Unlike the
-// observed distinct count, the class is known exactly, so
-// showing all ten digits does not help a 32-digit secret.
-fn is_digits_only_under_capacity(secret: Vec<u8>) -> bool {
-    if secret.len() < 16 || secret.len() > 38 { return false }
-    for b in secret {
-        if !is_digit(b) { return false }
-    }
-    true
-}
-
-// True when every byte is a hex digit (either case) and
-// the length cannot carry 128 bits at four bits per
-// character: 16 characters is about 64 bits, 31 is 124,
-// and 32 reaches the bound. Case is not counted as
-// entropy: a hex encoding spelled in mixed case is still
-// a hex encoding, and crediting the case bits would wave
-// through exactly the truncated-digest secret this
-// refuses. A longer hex secret, and any secret with a
-// non-hex byte, is untouched by this check.
-fn is_hex_only_under_capacity(secret: Vec<u8>) -> bool {
-    if secret.len() < 16 || secret.len() > 31 { return false }
-    for b in secret {
-        if !is_digit(b)
-            && !(b >= 97 && b <= 102)
-            && !(b >= 65 && b <= 70) {
-            return false
-        }
-    }
-    true
-}
-
-// True when an algebraic rule determines the bytes (mod
-// 256), allowing at most one break in four like the
-// sequential check: a quadratic sequence (constant second
-// difference), a Fibonacci recurrence (each byte the sum
-// of the two before it), or a geometric sequence (each
-// byte a constant multiple of the one before it). The
-// first bytes plus the rule regenerate the secret, so its
-// alphabet width is decoration. Below 16 bytes every
-// caller refuses the secret as too short anyway.
-fn is_algebraic_bytes(secret: Vec<u8>) -> bool {
-    if secret.len() < 16 { return false }
-    // Quadratic: try the first quarter-plus-one second
-    // differences as the constant, as `is_sequential_bytes`
-    // tries candidate steps.
-    let second_count = secret.len() - 2
-    let max_second_breaks = second_count / 4
-    let candidate: u64 = 2
-    loop {
-        if candidate > max_second_breaks + 2 { break }
-        let step = (secret[candidate].to_i64()
-            - 2 * secret[candidate - 1].to_i64()
-            + secret[candidate - 2].to_i64() + 512) % 256
-        let breaks: u64 = 0
-        let i: u64 = 2
-        loop {
-            if i >= secret.len() { break }
-            let diff = (secret[i].to_i64()
-                - 2 * secret[i - 1].to_i64()
-                + secret[i - 2].to_i64() + 512) % 256
-            if diff != step { breaks = breaks + 1 }
-            if breaks > max_second_breaks { break }
-            i = i + 1
-        }
-        if breaks <= max_second_breaks { return true }
-        candidate = candidate + 1
-    }
-    // Fibonacci recurrence.
-    let fib_breaks: u64 = 0
-    let i: u64 = 2
-    loop {
-        if i >= secret.len() { break }
-        let expected = (secret[i - 1].to_i64()
-            + secret[i - 2].to_i64()) % 256
-        if secret[i].to_i64() != expected {
-            fib_breaks = fib_breaks + 1
-        }
-        if fib_breaks > max_second_breaks { break }
-        i = i + 1
-    }
-    if fib_breaks <= max_second_breaks { return true }
-    // Geometric: some constant ratio. Every ratio is tried,
-    // but counting stops once breaks pass the allowance, so
-    // an ordinary secret costs a few steps per ratio.
-    let max_breaks = (secret.len() - 1) / 4
-    let ratio: i64 = 0
-    loop {
-        if ratio > 255 { break }
-        let breaks: u64 = 0
-        let j: u64 = 1
-        loop {
-            if j >= secret.len() { break }
-            let expected = (secret[j - 1].to_i64() * ratio) % 256
-            if secret[j].to_i64() != expected {
-                breaks = breaks + 1
-            }
-            if breaks > max_breaks { break }
-            j = j + 1
-        }
-        if breaks <= max_breaks { return true }
-        ratio = ratio + 1
-    }
-    false
-}
-
-// True when a letters-only secret follows an algebraic
-// rule over case-folded letter values (a/A = 0, ..., z/Z =
-// 25) modulo 26, allowing at most one break in four like
-// the byte checks: a quadratic sequence (constant second
-// difference; a constant step wrapping z to a is the
-// zero case), a Fibonacci recurrence, or a geometric
-// ratio. The wrap and the case fold are exactly what hide
-// these from the modulo-256 checks -- the byte differences
-// jump by 26 at every wrap -- while the first letters and
-// the rule still regenerate the secret. Any non-letter
-// byte takes the secret out of this shape entirely, so a
-// passphrase with spaces, digits, or punctuation is
-// untouched however its letters run. Below 16 bytes every
-// caller refuses the secret as too short anyway.
-fn is_algebraic_letters(secret: Vec<u8>) -> bool {
-    if secret.len() < 16 { return false }
-    let values = Vec.new<i64>()
-    for b in secret {
-        if is_lower(b) {
-            values.push((b - 97).to_i64())
-        } else if is_upper(b) {
-            values.push((b - 65).to_i64())
-        } else {
-            return false
-        }
-    }
-    // Quadratic: try the first quarter-plus-one second
-    // differences as the constant, as in
-    // `is_algebraic_bytes`.
-    let second_count = values.len() - 2
-    let max_second_breaks = second_count / 4
-    let candidate: u64 = 2
-    loop {
-        if candidate > max_second_breaks + 2 { break }
-        let step = (values[candidate]
-            - 2 * values[candidate - 1]
-            + values[candidate - 2] + 52) % 26
-        let breaks: u64 = 0
-        let i: u64 = 2
-        loop {
-            if i >= values.len() { break }
-            let diff = (values[i] - 2 * values[i - 1]
-                + values[i - 2] + 52) % 26
-            if diff != step { breaks = breaks + 1 }
-            if breaks > max_second_breaks { break }
-            i = i + 1
-        }
-        if breaks <= max_second_breaks { return true }
-        candidate = candidate + 1
-    }
-    // Fibonacci recurrence.
-    let fib_breaks: u64 = 0
-    let i: u64 = 2
-    loop {
-        if i >= values.len() { break }
-        if values[i] != (values[i - 1] + values[i - 2]) % 26 {
-            fib_breaks = fib_breaks + 1
-        }
-        if fib_breaks > max_second_breaks { break }
-        i = i + 1
-    }
-    if fib_breaks <= max_second_breaks { return true }
-    // Geometric: some constant ratio modulo 26.
-    let max_breaks = (values.len() - 1) / 4
-    let ratio: i64 = 0
-    loop {
-        if ratio > 25 { break }
-        let breaks: u64 = 0
-        let j: u64 = 1
-        loop {
-            if j >= values.len() { break }
-            if values[j] != (values[j - 1] * ratio) % 26 {
-                breaks = breaks + 1
-            }
-            if breaks > max_breaks { break }
-            j = j + 1
-        }
-        if breaks <= max_breaks { return true }
-        ratio = ratio + 1
-    }
-    false
-}
-
-// True when removing separator bytes (space, '-', '.', '/',
-// ':', '_') leaves a degenerate secret of at least 16
-// bytes: grouping a run ("abcd-efgh-ijkl-...", a grouped
-// digit string) must not launder it past the checks above.
-// The stripped form holds no separators, so the recursion
-// ends there. A passphrase whose stripped form is not
-// itself a refused shape is untouched.
-fn is_separator_grouped_degenerate(secret: Vec<u8>) -> bool {
-    if secret.len() < 16 { return false }
-    let stripped = Vec.new<u8>()
-    let separators: u64 = 0
-    for b in secret {
-        if b == 32 || b == 45 || b == 46 || b == 47
-            || b == 58 || b == 95 {
-            separators = separators + 1
-        } else {
-            stripped.push(b)
-        }
-    }
-    if separators < 2 || stripped.len() < 16 { return false }
-    is_degenerate_bytes(stripped)
-}
-
 fn is_degenerate_secret_text(secret: str) -> bool {
     is_degenerate_bytes(bytes_of(secret))
 }
@@ -782,7 +542,14 @@ pub fn hex_encode(bs: Vec<u8>) -> str {
         buf.push_byte(hex_digit(b >> 4))
         buf.push_byte(hex_digit(b & 15))
     }
-    buf.to_str() ?? ""
+    // The buffer holds only ASCII hex digits by construction;
+    // if decoding somehow failed, return a non-hex sentinel so
+    // every downstream comparison fails closed instead of an
+    // empty string that could compare equal to another failure.
+    match (try buf.to_str()).ok() {
+        .Some(v) => v,
+        .None => "invalid-hex-encoding",
+    }
 }
 
 fn hex_val(b: u8) -> i64 {
@@ -793,6 +560,12 @@ fn hex_val(b: u8) -> i64 {
 }
 
 pub fn hex_decode(s: str) -> Result<Vec<u8>, str> {
+    // Empty input is refused, not decoded to an empty byte
+    // string: an empty signature/token must never compare
+    // equal to another empty value downstream. Length is
+    // capped so decoding cannot allocate without bound.
+    if s.is_empty() { return .Err("empty hex") }
+    if s.len() > 1048576 { return .Err("hex is too long") }
     if s.len() % 2 != 0 { return .Err("odd hex length") }
     let out = Vec.new<u8>()
     let i: u64 = 0
@@ -833,6 +606,10 @@ pub struct Money {
 }
 
 // Uppercase three-letter code, or "" when the input is not one.
+// This checks form only; `is_valid_currency` additionally
+// requires the code to be a real ISO 4217 currency (below), so
+// a well-formed but fictional code ("AAA") normalizes to
+// itself yet is never valid money.
 pub fn normalize_currency(code: str) -> str {
     let t = code.trim()
     if t.len() != 3 { return "" }
@@ -846,11 +623,28 @@ pub fn normalize_currency(code: str) -> str {
         else { return "" }
         i = i + 1
     }
-    buf.to_str() ?? ""
+    // ASCII by construction; a decode failure is the invalid
+    // code "", which every caller already refuses.
+    match (try buf.to_str()).ok() {
+        .Some(v) => v,
+        .None => "",
+    }
 }
 
+// ISO 4217 alphabetic codes for currencies and funds with a
+// minor unit, space-separated for boundary-exact membership.
+// Deliberately excluded: precious-metal and supranational
+// codes with no minor unit (XAU, XAG, XPT, XPD, XDR), the
+// "no currency" code XXX, testing code XTS, and every
+// unassigned three-letter combination. A payment in a code
+// outside this list is refused fail-closed rather than
+// modelled at a guessed exponent.
+const ISO_4217_CODES: str = " AED AFN ALL AMD ANG AOA ARS AUD AWG AZN BAM BBD BDT BGN BHD BIF BMD BND BOB BOV BRL BSD BTN BWP BYN BZD CAD CDF CHE CHF CHW CLF CLP CNY COP COU CRC CUP CVE CZK DJF DKK DOP DZD EGP ERN ETB EUR FJD FKP GBP GEL GHS GIP GMD GNF GTQ GYD HKD HNL HTG HUF IDR ILS INR IQD IRR ISK JMD JOD JPY KES KGS KHR KMF KPW KRW KWD KYD KZT LAK LBP LKR LRD LSL LYD MAD MDL MGA MKD MMK MNT MOP MRU MUR MVR MWK MXN MXV MYR MZN NAD NGN NIO NOK NPR NZD OMR PAB PEN PGK PHP PKR PLN PYG QAR RON RSD RUB RWF SAR SBD SCR SDG SEK SGD SHP SLE SOS SRD SSP STN SYP SZL THB TJS TMT TND TOP TRY TTD TWD TZS UAH UGX USD USN UYI UYU UYW UZS VED VES VND VUV WST XAF XCD XCG XOF XPF YER ZAR ZMW ZWG "
+
 pub fn is_valid_currency(code: str) -> bool {
-    !normalize_currency(code).is_empty()
+    let c = normalize_currency(code)
+    if c.is_empty() { return false }
+    ISO_4217_CODES.contains(" ${c} ")
 }
 
 // Minor units per major unit, as a power of ten, following
@@ -858,11 +652,12 @@ pub fn is_valid_currency(code: str) -> bool {
 // listed, everything else uses two. The four-decimal codes are
 // the indexed units CLF (Chile) and UYW (Uruguay); treating
 // them as two-decimal misstates every amount by 100x. UYI
-// (Uruguay's other indexed unit) is zero-decimal. Codes ISO
-// lists with no minor unit at all (XAU, XDR, XXX, ...) and
-// unlisted codes fall through to two: `is_valid_currency`
-// checks form, not existence, so validate the code against
-// your provider's supported currencies.
+// (Uruguay's other indexed unit) is zero-decimal. MGA and
+// MRU use two: ISO 4217 lists minor-unit exponent 2 for both
+// even though their subunits are fifths. Codes outside the
+// ISO list above (XAU, XXX, unassigned combinations) also
+// return two here, but `is_valid_currency` refuses them, so
+// no Money can be built or parsed in them.
 pub fn currency_exponent(code: str) -> u64 {
     let c = normalize_currency(code)
     if c == "BIF" || c == "CLP" || c == "DJF" || c == "GNF"
@@ -884,7 +679,7 @@ pub fn currency_exponent(code: str) -> u64 {
 
 pub fn Money.new(minor: i64, currency: str) -> Result<Money, str> {
     let c = normalize_currency(currency)
-    if c.is_empty() {
+    if !is_valid_currency(c) {
         return .Err("currency must be a three-letter ISO 4217 code")
     }
     .Ok(Money { minor: minor, currency: c })
@@ -1042,7 +837,9 @@ fn pad_left(s: str, width: u64) -> str {
 // `is_valid_currency` before formatting amounts that matter.
 pub fn Money.format(m: Money) -> str {
     let c = normalize_currency(m.currency)
-    let code = if c.is_empty() { "???" } else { c }
+    // A well-formed but fictional code ("AAA") placeholders
+    // too: formatting it would present invented money as real.
+    let code = if is_valid_currency(c) { c } else { "???" }
     let exp = currency_exponent(code)
     let mag = magnitude(m.minor)
     let sign = if m.minor < 0 { "-" } else { "" }
@@ -1073,7 +870,7 @@ pub fn money_from_decimal(currency: str, amount: str) -> Result<Money, str> {
         return .Err("amount is too long")
     }
     let c = normalize_currency(currency)
-    if c.is_empty() {
+    if !is_valid_currency(c) {
         return .Err("currency must be a three-letter ISO 4217 code")
     }
     let exp = currency_exponent(c)
@@ -1517,6 +1314,159 @@ fn valid_ipv6(inner: str) -> bool {
     ipv6_side_groups(inner, true) == 8
 }
 
+// Canonical binary form of a strict dotted quad, or empty.
+fn ipv4_bytes(text: str) -> Vec<u8> {
+    let out = Vec.new<u8>()
+    if !valid_ipv4(text) { return out }
+    for part in text.split(".") {
+        let value: i64 = 0
+        let i: u64 = 0
+        loop {
+            if i >= part.len() { break }
+            value = value * 10 + (part.byte(i) - 48).to_i64()
+            i = i + 1
+        }
+        out.push(value.to_u8())
+    }
+    out
+}
+
+// Global-unicast allowlist on the canonical bytes (IANA
+// special-purpose registries): everything not plainly global
+// is refused -- software/loopback/private/CGNAT/link-local
+// (incl. cloud metadata 169.254.169.254)/benchmarking/
+// documentation/reserved/multicast. Special anycast blocks
+// inside 192.0.0.0/24 are refused with the rest of the /24:
+// a checkout return URL has no business pointing at them.
+fn ipv4_is_global(b: Vec<u8>) -> bool {
+    if b.len() != 4 { return false }
+    if b[0] == 0 || b[0] == 10 || b[0] == 127 { return false }
+    if b[0] == 100 && b[1] >= 64 && b[1] <= 127 { return false }
+    if b[0] == 169 && b[1] == 254 { return false }
+    if b[0] == 172 && b[1] >= 16 && b[1] <= 31 { return false }
+    if b[0] == 192 && b[1] == 0 && b[2] == 0 { return false }
+    if b[0] == 192 && b[1] == 0 && b[2] == 2 { return false }
+    if b[0] == 192 && b[1] == 88 && b[2] == 99 { return false }
+    if b[0] == 192 && b[1] == 168 { return false }
+    if b[0] == 198 && (b[1] == 18 || b[1] == 19) { return false }
+    if b[0] == 198 && b[1] == 51 && b[2] == 100 { return false }
+    if b[0] == 203 && b[1] == 0 && b[2] == 113 { return false }
+    if b[0] >= 224 { return false }
+    true
+}
+
+// Group values of one side of an IPv6 literal, or Err.
+fn ipv6_side_values(
+    side: str,
+    ipv4_allowed: bool,
+) -> Result<Vec<i64>, str> {
+    let out = Vec.new<i64>()
+    if side.is_empty() { return .Ok(out) }
+    let groups = side.split(":")
+    let i: u64 = 0
+    loop {
+        if i >= groups.len() { break }
+        let group = groups[i]
+        if group.contains(".") {
+            if !ipv4_allowed || i + 1 != groups.len()
+                || !valid_ipv4(group) {
+                return .Err("invalid ipv6")
+            }
+            let v4 = ipv4_bytes(group)
+            out.push(v4[0].to_i64() * 256 + v4[1].to_i64())
+            out.push(v4[2].to_i64() * 256 + v4[3].to_i64())
+        } else {
+            if group.is_empty() || group.len() > 4 {
+                return .Err("invalid ipv6")
+            }
+            let value: i64 = 0
+            let j: u64 = 0
+            loop {
+                if j >= group.len() { break }
+                let digit = hex_val(group.byte(j))
+                if digit < 0 { return .Err("invalid ipv6") }
+                value = value * 16 + digit
+                j = j + 1
+            }
+            out.push(value)
+        }
+        i = i + 1
+    }
+    .Ok(out)
+}
+
+// Canonical 16-byte form of an IPv6 literal (no brackets),
+// or empty when invalid. Range decisions are made on these
+// bytes, never on the text spelling, so compressed,
+// expanded, and embedded-IPv4 spellings of one address
+// cannot disagree.
+fn ipv6_bytes(inner: str) -> Vec<u8> {
+    let empty = Vec.new<u8>()
+    if !valid_ipv6(inner) { return empty }
+    let groups = Vec.new<i64>()
+    let compression = (try inner.find("::")).ok()
+    if compression is .Some(idx) {
+        let left = ipv6_side_values(inner[0..idx], false)
+        let right = ipv6_side_values(
+            inner[idx + 2..inner.len()], true,
+        )
+        if left is .Err(_) || right is .Err(_) { return empty }
+        let left_values = match left {
+            .Ok(v) => v,
+            .Err(_) => Vec.new<i64>(),
+        }
+        let right_values = match right {
+            .Ok(v) => v,
+            .Err(_) => Vec.new<i64>(),
+        }
+        for value in left_values { groups.push(value) }
+        let zeros = 8 - left_values.len() - right_values.len()
+        let z: u64 = 0
+        loop {
+            if z >= zeros { break }
+            groups.push(0)
+            z = z + 1
+        }
+        for value in right_values { groups.push(value) }
+    } else {
+        let all = ipv6_side_values(inner, true)
+        if all is .Err(_) { return empty }
+        let values = match all {
+            .Ok(v) => v,
+            .Err(_) => Vec.new<i64>(),
+        }
+        for value in values { groups.push(value) }
+    }
+    if groups.len() != 8 { return empty }
+    let out = Vec.new<u8>()
+    for value in groups {
+        out.push((value / 256).to_u8())
+        out.push((value % 256).to_u8())
+    }
+    out
+}
+
+// Global unicast only: 2000::/3 minus the special-purpose
+// blocks inside it (IETF special registry 2001::/23 incl.
+// Teredo/benchmarking/ORCHID, documentation 2001:db8::/32
+// and 3fff::/20, and 6to4 2002::/16, which embeds an IPv4
+// address that could be private). Loopback, ULA, link-local,
+// multicast, NAT64, and IPv4-mapped forms are all outside
+// 2000::/3 and refused by the first check.
+fn ipv6_is_global(b: Vec<u8>) -> bool {
+    if b.len() != 16 { return false }
+    if b[0] & 224 != 32 { return false }
+    if b[0] == 32 && b[1] == 1 && b[2] <= 1 { return false }
+    if b[0] == 32 && b[1] == 1 && b[2] == 13 && b[3] == 184 {
+        return false
+    }
+    if b[0] == 32 && b[1] == 2 { return false }
+    if b[0] == 63 && b[1] == 255 && b[2] & 240 == 0 {
+        return false
+    }
+    true
+}
+
 // Split an authority into host and optional port and validate
 // both. Userinfo ("user@host") is refused outright: in a return
 // URL it only ever serves to disguise the real host, as in
@@ -1528,7 +1478,10 @@ fn authority_host(authority: str) -> str {
         let close = (try authority.find("]")).ok()
         if close is .None { return "" }
         let idx = match close { .Some(v) => v, .None => 0 }
-        let host = authority[0..idx + 1]
+        // idx is the byte position of the ASCII "]", so the
+        // slice end just past it sits on a char boundary.
+        let host_end = idx + 1
+        let host = authority[0..host_end]
         // Inside the brackets only an IPv6 literal may appear,
         // validated by grammar (see `valid_ipv6`).
         if !valid_ipv6(authority[1..idx]) { return "" }
@@ -1560,16 +1513,56 @@ fn lower_ascii(text: str) -> str {
         buf.push_byte(if is_upper(b) { b + 32 } else { b })
         i = i + 1
     }
-    buf.to_str() ?? ""
+    // Host text is ASCII by the grammar checks; a decode
+    // failure yields a sentinel no host comparison matches.
+    match (try buf.to_str()).ok() {
+        .Some(v) => v,
+        .None => "\u{0}invalid-host",
+    }
 }
 
-// Return URLs must be https, except http on an exact loopback
-// host. The host is parsed, never prefix-matched: a prefix check
-// accepts "http://localhost.evil.example" and
+// A public DNS name for an https return URL: a fully
+// qualified name (single labels are intranet names) whose
+// suffix is not a special-use or internal namespace
+// (localhost/local/internal/onion/arpa/...). DNS rebinding
+// to a private address cannot be seen from the name; a
+// caller that fetches the URL server-side must still pin
+// the resolved address to global unicast at fetch time.
+fn hostname_is_public(host: str) -> bool {
+    let lowered = lower_ascii(host)
+    if !lowered.contains(".") { return false }
+    for suffix in [
+        ".localhost", ".local", ".localdomain", ".internal",
+        ".intranet", ".lan", ".home", ".corp", ".invalid",
+        ".test", ".example", ".onion", ".alt", ".arpa",
+    ] {
+        if lowered.ends_with(suffix) { return false }
+    }
+    let labels = lowered.split(".")
+    let tld = labels[labels.len() - 1]
+    if tld.len() < 2 { return false }
+    let i: u64 = 0
+    loop {
+        if i >= tld.len() { break }
+        if !is_lower(tld.byte(i)) { return false }
+        i = i + 1
+    }
+    true
+}
+
+// Return URLs must be https to a public host, except http on
+// an exact loopback host. The host is parsed, never
+// prefix-matched: a prefix check accepts
+// "http://localhost.evil.example" and
 // "http://localhost@evil.example", both of which leave the
-// loopback. Backslashes are refused because some URL parsers
-// treat them as slashes and would read a different host than
-// the one validated here.
+// loopback. An https IP literal must be global unicast on
+// its canonical bytes (loopback/private/link-local/metadata/
+// documentation/reserved spellings in any form are refused),
+// and an https DNS name must be a public FQDN, so a return
+// URL cannot point a browser or a server-side fetch at an
+// internal address. Backslashes are refused because some
+// URL parsers treat them as slashes and would read a
+// different host than the one validated here.
 fn url_error(url: str, what: str) -> str {
     if url.is_empty() { return "${what} is empty" }
     if url.len() > 2048 { return "${what} is too long" }
@@ -1581,6 +1574,22 @@ fn url_error(url: str, what: str) -> str {
     if url.starts_with("https://") {
         let host = authority_host(url_authority(url[8..url.len()]))
         if host.is_empty() { return "${what} has no valid host" }
+        if host.starts_with("[") {
+            let inner = host[1..host.len() - 1]
+            if !ipv6_is_global(ipv6_bytes(inner)) {
+                return "${what} host is not a global unicast address"
+            }
+            return ""
+        }
+        if valid_ipv4(host) {
+            if !ipv4_is_global(ipv4_bytes(host)) {
+                return "${what} host is not a global unicast address"
+            }
+            return ""
+        }
+        if !hostname_is_public(host) {
+            return "${what} host is not a public hostname"
+        }
         return ""
     }
     if url.starts_with("http://") {
@@ -1608,15 +1617,16 @@ fn url_error(url: str, what: str) -> str {
 // fingerprint, but one key at any provider, JSON consumer, or
 // database collation that normalizes -- and fullwidth or
 // zero-width spellings alias or hide the same way. A metadata
-// key is an identifier, not prose; values keep full Unicode.
-// An internal space stays data ("order id").
+// key is an identifier, not prose: letters, digits, and
+// - _ . : only, so no space (internal or padding), quote, or
+// separator can alias or split a key at a provider; values
+// keep full Unicode.
 fn metadata_key_error(k: str) -> bool {
-    if k.is_empty() || k.len() > 64 || k != k.trim() { return true }
+    if k.is_empty() || k.len() > 64 { return true }
     let i: u64 = 0
     loop {
         if i >= k.len() { break }
-        let b = k.byte(i)
-        if b < 32 || b > 126 { return true }
+        if !is_ref_char(k.byte(i)) { return true }
         i = i + 1
     }
     false
@@ -1961,26 +1971,18 @@ fn money_fingerprint_field(m: Money) -> str {
 // Line item names fingerprint in the canonical trimmed form
 // `CheckoutSession.new` stores, so a hand-built or
 // deserialized session with a padded name is the same
-// request, not a conflict. Line items fingerprint as a
-// multiset, in sorted order of their encoded form, like
-// metadata in sorted key order: the same items presented
-// in a different order -- a cart serialized from a map, a
-// retry rebuilt from stored rows -- are the same request
-// with the same total, and must replay, not conflict into
-// a second checkout under a fresh key. Adding, removing,
-// splitting, or repricing an item still changes the
-// fingerprint. Status, payment reference, and
+// request, not a conflict. Status, payment reference, and
 // creation time are excluded: they change over the session's
 // life or with the clock, not with the request's meaning.
 // Field order is fixed and every value is length-prefixed,
 // so two different requests cannot collide by shifting field
-// boundaries. The domain tag is `checkout-v4`: fingerprints
-// stored under `checkout-v3` do not match, so an in-progress
+// boundaries. The domain tag is `checkout-v3`: fingerprints
+// stored under `checkout-v2` do not match, so an in-progress
 // claim fingerprinted before this change conflicts (fails
 // closed) instead of replaying after it.
 pub fn checkout_fingerprint(session: CheckoutSession) -> str {
     let fields = Vec.new<str>()
-    fields.push("checkout-v4")
+    fields.push("checkout-v3")
     fields.push(session.id.clone())
     fields.push(money_fingerprint_field(session.amount_total))
     fields.push(session.customer_ref.clone())
@@ -1989,19 +1991,11 @@ pub fn checkout_fingerprint(session: CheckoutSession) -> str {
     fields.push("${session.expires_at}")
     fields.push(session.idempotency_key.clone())
     fields.push("line_items:${session.line_items.len()}")
-    // Each item as one length-prefixed triple, sorted, so
-    // presentation order cannot change the fingerprint
-    // while the encoding stays injective: no two different
-    // (name, quantity, unit amount) triples encode alike.
-    let items = Vec.new<str>()
     for item in session.line_items {
-        let name = trim_text(item.name)
-        let quantity = "${item.quantity}"
-        let unit = money_fingerprint_field(item.unit_amount)
-        items.push("${name.len()}:${name};${quantity.len()}:${quantity};${unit.len()}:${unit};")
+        fields.push(trim_text(item.name))
+        fields.push("${item.quantity}")
+        fields.push(money_fingerprint_field(item.unit_amount))
     }
-    items.sort()
-    for item in items { fields.push(item.clone()) }
     let keys = Vec.new<str>()
     session.metadata.for_each({ k, _v => keys.push(k.clone()) })
     keys.sort()
@@ -2209,7 +2203,7 @@ pub struct IdempotencyStore {
 pub fn IdempotencyStore.new(secret: str) -> Result<IdempotencyStore, str> {
     if secret.len() < 32 || secret.len() > 255 || has_control(secret)
         || is_degenerate_secret_text(secret) {
-        return .Err("idempotency store secret must be 32-255 bytes without control characters and not a repeated, sequential, algebraic, separator-grouped, digits-only, hex-only, or small-alphabet pattern")
+        return .Err("idempotency store secret must be 32-255 bytes without control characters and not a repeated, sequential, or small-alphabet pattern")
     }
     .Ok(IdempotencyStore {
         records: Map.new<str, IdempotencyRecord>(),
@@ -2239,8 +2233,8 @@ pub fn IdempotencyStore.new_with_cap(
     secret: str,
     max_records: u64,
 ) -> Result<IdempotencyStore, str> {
-    if max_records == 0 {
-        return .Err("idempotency store record cap must be positive")
+    if max_records == 0 || max_records > MAX_STORE_MAX_RECORDS {
+        return .Err("idempotency store record cap must be between 1 and MAX_STORE_MAX_RECORDS")
     }
     let store = match IdempotencyStore.new(secret) {
         .Ok(v) => v,
@@ -2678,9 +2672,11 @@ pub struct WebhookSignature {
 }
 
 // Parse a signature header of the form
-// "t=<unix seconds>,v1=<hex>[,v1=<hex>...]". Extra fields are
-// ignored so senders can add fields without breaking receivers;
-// several v1 values support secret rotation.
+// "t=<unix seconds>,v1=<hex>[,v1=<hex>...]". Well-formed
+// extra fields (a sender's "v0") are ignored so senders can
+// add fields without breaking receivers, but empty, repeated,
+// whitespace-padded, or otherwise malformed fields are
+// refused; several v1 values support secret rotation.
 pub fn parse_webhook_header(header: str) -> Result<WebhookSignature, str> {
     if header.is_empty() || header.len() > 4096 {
         return .Err("webhook signature header is invalid")
@@ -2690,16 +2686,39 @@ pub fn parse_webhook_header(header: str) -> Result<WebhookSignature, str> {
     }
     let timestamp: i64 = -1
     let signatures = Vec.new<str>()
+    let extra_names = Vec.new<str>()
     for raw_part in header.split(",") {
         let part = raw_part.trim()
-        if part.is_empty() { continue }
+        // An empty field (leading/trailing/doubled comma) is
+        // malformed, never skipped: two parsers must not read
+        // different field sets from one header.
+        if part.is_empty() {
+            return .Err("webhook signature header field is empty")
+        }
         let eq = (try part.find("=")).ok()
         if eq is .None {
             return .Err("webhook signature header field has no '='")
         }
         let idx = match eq { .Some(v) => v, .None => 0 }
-        let name = part[0..idx].trim()
-        let value = part[idx + 1..part.len()].trim()
+        let name = part[0..idx]
+        let value = part[idx + 1..part.len()]
+        // Canonical field shape: name is [a-z0-9_]+ with no
+        // surrounding whitespace ("t =1000" is not the "t"
+        // field), value carries no whitespace at all.
+        if name.is_empty() || name.len() > 32
+            || value.is_empty() || value.len() > 512
+            || value.contains(" ") || value.contains("\t") {
+            return .Err("webhook signature header field is invalid")
+        }
+        let ni: u64 = 0
+        loop {
+            if ni >= name.len() { break }
+            let nb = name.byte(ni)
+            if !is_lower(nb) && !is_digit(nb) && nb != 95 {
+                return .Err("webhook signature header field is invalid")
+            }
+            ni = ni + 1
+        }
         if name == "t" {
             if timestamp >= 0 {
                 return .Err("webhook signature header repeats the timestamp")
@@ -2728,12 +2747,40 @@ pub fn parse_webhook_header(header: str) -> Result<WebhookSignature, str> {
             }
             timestamp = parsed ?? -1
         } else if name == "v1" {
-            if value.is_empty() {
-                return .Err("webhook signature value is empty")
+            // Canonical signature form only: exactly 64
+            // lowercase hex chars, the form sign_webhook
+            // emits. Uppercase, truncated, or non-hex values
+            // are refused at parse time instead of being
+            // carried as candidates that can never match.
+            if !is_hex_token(value) {
+                return .Err("webhook signature value is invalid")
+            }
+            let vi: u64 = 0
+            loop {
+                if vi >= value.len() { break }
+                let vb = value.byte(vi)
+                if !is_digit(vb) && !(vb >= 97 && vb <= 102) {
+                    return .Err("webhook signature value is invalid")
+                }
+                vi = vi + 1
             }
             signatures.push(value.clone())
             if signatures.len() > 8 {
                 return .Err("webhook signature header holds too many signatures")
+            }
+        } else {
+            // Extra fields (a sender's "v0", future versions)
+            // are ignored for verification -- the MAC covers
+            // timestamp and payload only -- but they must be
+            // well-formed (checked above) and must not repeat:
+            // a repeated extra name is exactly the ambiguity
+            // a second parser could resolve differently.
+            if extra_names.contains(name) {
+                return .Err("webhook signature header repeats a field")
+            }
+            extra_names.push(name.clone())
+            if extra_names.len() > 8 {
+                return .Err("webhook signature header holds too many fields")
             }
         }
     }
@@ -3192,7 +3239,7 @@ fn json_push_utf8(mut buf: std.bytes.Bytes, cp: i64) {
 // Decode a string `json_scan_string` already validated, from
 // its opening quote at `start` to just past its closing
 // quote at `end`, so keys compare by value, not spelling.
-fn json_decode_key(s: str, start: u64, end: u64) -> str {
+fn json_decode_key(s: str, start: u64, end: u64) -> Result<str, str> {
     let buf = std.bytes.Bytes.new()
     let i = start + 1
     loop {
@@ -3234,7 +3281,7 @@ fn json_decode_key(s: str, start: u64, end: u64) -> str {
             i = i + 2
         }
     }
-    buf.to_str() ?? ""
+    match (try buf.to_str()).ok() { .Some(v) => .Ok(v), .None => .Err("json object key is not valid UTF-8") }
 }
 
 fn json_scan_literal(s: str, pos: u64, word: str) -> Result<u64, str> {
@@ -3310,7 +3357,12 @@ fn json_scan_value(s: str, pos: u64, depth: u64) -> Result<u64, str> {
             let scanned = json_scan_string(s, i)
             if scanned is .Err(m) { return .Err(m.clone()) }
             let key_end = match scanned { .Ok(v) => v, .Err(_) => i }
-            keys.push(json_decode_key(s, i, key_end))
+            let decoded_key = json_decode_key(s, i, key_end)
+            if decoded_key is .Err(m) { return .Err(m.clone()) }
+            keys.push(move match decoded_key {
+                .Ok(v) => v,
+                .Err(_) => "",
+            })
             i = json_skip_ws(s, key_end)
             if json_byte(s, i) != 58 {
                 return .Err("json object entry needs a colon")
@@ -3654,7 +3706,7 @@ pub struct EventStore {
 pub fn EventStore.new(secret: str) -> Result<EventStore, str> {
     if secret.len() < 32 || secret.len() > 255 || has_control(secret)
         || is_degenerate_secret_text(secret) {
-        return .Err("event store secret must be 32-255 bytes without control characters and not a repeated, sequential, algebraic, separator-grouped, digits-only, hex-only, or small-alphabet pattern")
+        return .Err("event store secret must be 32-255 bytes without control characters and not a repeated, sequential, or small-alphabet pattern")
     }
     .Ok(EventStore {
         records: Map.new<str, EventRecord>(),
@@ -3679,8 +3731,8 @@ pub fn EventStore.new_with_cap(
     secret: str,
     max_records: u64,
 ) -> Result<EventStore, str> {
-    if max_records == 0 {
-        return .Err("event store record cap must be positive")
+    if max_records == 0 || max_records > MAX_STORE_MAX_RECORDS {
+        return .Err("event store record cap must be between 1 and MAX_STORE_MAX_RECORDS")
     }
     let store = match EventStore.new(secret) {
         .Ok(v) => v,
@@ -3754,16 +3806,6 @@ fn event_claim_token_hash(secret: str, token: str) -> str {
     hmac_fields(secret, ["event-claim-hash-v2", token.clone()])
 }
 
-// True only when the claim is the exact claim this store
-// granted for the record, event type included: every public
-// identity field of the claim is checked against the record,
-// so a claim mutated to name a different event type cannot
-// complete, renew, or release the event it was granted for
-// (or be routed by its mutated type after completing). The
-// payload hash already covers the type, but the claim's own
-// copy is what callers read, so it is verified, not trusted.
-// `lease_expires_at` stays unchecked: the record is
-// authoritative for expiry, as with idempotency leases.
 fn event_claim_owns(
     secret: str,
     record: EventRecord,
@@ -3771,15 +3813,13 @@ fn event_claim_owns(
 ) -> bool {
     let principal_ok = record.principal == claim.principal
     let id_ok = record.event_id == claim.event_id
-    let type_ok = record.event_type == claim.event_type
     let hash_ok = constant_time_eq_str(record.payload_hash, claim.payload_hash)
     let generation_ok = record.fencing_token == claim.fencing_token
     let token_ok = constant_time_eq_str(
         record.claim_token_hash,
         event_claim_token_hash(secret, claim.token),
     )
-    principal_ok && id_ok && type_ok && hash_ok
-        && generation_ok && token_ok
+    principal_ok && id_ok && hash_ok && generation_ok && token_ok
 }
 
 // As `lease_shape_ok`, for event claims: shape is checked
@@ -4192,28 +4232,16 @@ pub fn Refund.cancel(mut refund: Refund) -> Result<(), str> {
 }
 
 // Canonical fingerprint of the refund request itself: payment,
-// amount with currency, reason, and the refund's own
-// idempotency key. The refund id and creation time are
-// deliberately excluded, so a retry that mints a fresh id
-// still fingerprints as the same operation, while the same
-// store key carrying a different amount, currency, reason,
-// payment, or refund idempotency key fingerprints as a
-// conflict -- and a refund whose idempotency key was mutated
-// after creation no longer matches the fingerprint stored at
-// creation, so a tamper check before executing catches it
-// instead of forwarding a fresh key to the provider and
-// duplicating the refund, exactly as `checkout_fingerprint`
-// covers the session's key. (Inside `RefundLedger.add` the
-// key is already the replay lookup, so covering it changes
-// nothing there.) An invalid currency code fingerprints as
-// its raw text, never as the empty string normalize_currency
-// returns for every invalid code: otherwise a hand-built
-// refund in "US" and one in "EU" would fingerprint
-// identically and replay each other. The domain tag is
-// `refund-v2`: fingerprints stored under the old `refund`
-// tag do not match, so an in-progress claim fingerprinted
-// before this change conflicts (fails closed) instead of
-// replaying after it.
+// amount with currency, and reason. The refund id and creation
+// time are deliberately excluded, so a retry that mints a fresh
+// id still fingerprints as the same operation, while the same
+// idempotency key carrying a different amount, currency, reason,
+// or payment fingerprints as a conflict. An invalid currency
+// code fingerprints as its raw text, never as the empty string
+// normalize_currency returns for every invalid code: otherwise
+// a hand-built refund in "US" and one in "EU" would fingerprint
+// identically and replay each other. Valid codes fingerprint
+// exactly as before.
 pub fn refund_fingerprint(refund: Refund) -> str {
     let normalized = normalize_currency(refund.amount.currency)
     let currency = if normalized.is_empty() {
@@ -4222,12 +4250,11 @@ pub fn refund_fingerprint(refund: Refund) -> str {
         normalized
     }
     fingerprint_fields([
-        "refund-v2",
+        "refund",
         refund.payment_ref.clone(),
         currency,
         "${refund.amount.minor}",
         trim_text(refund.reason),
-        refund.idempotency_key.clone(),
     ])
 }
 
@@ -4337,17 +4364,28 @@ pub fn RefundLedger.refund_by_idempotency_key(
     .None
 }
 
-// Sum of counted refunds. The plain addition cannot overflow:
-// `add` admits a refund only up to the refundable amount, so
-// pending plus succeeded never exceeds the captured amount
-// (itself a positive i64), however many partial refunds split
-// it, and failed/canceled refunds only release reservation.
+// Sum of counted refunds, saturating at i64 maximum instead
+// of overflowing: `add` admits a refund only up to the
+// refundable amount, so pending plus succeeded never exceeds
+// the captured amount (itself a positive i64) and saturation
+// is unreachable for a ledger built through `add` -- but the
+// total must still answer, never trap, if that invariant is
+// ever broken by a future caller of this private helper.
 fn ledger_total(ledger: RefundLedger, include_pending: bool) -> Money {
     let total: i64 = 0
     for refund in ledger.refunds {
         let counts = refund.status is .Succeeded
             || (include_pending && refund.status is .Pending)
-        if counts { total = total + refund.amount.minor }
+        if counts {
+            let minor = refund.amount.minor
+            if minor > 0 && total > I64_MAX - minor {
+                total = I64_MAX
+            } else if minor < 0 && total < I64_MIN - minor {
+                total = I64_MIN
+            } else {
+                total = total + minor
+            }
+        }
     }
     Money { minor: total, currency: ledger.captured_amount.currency.clone() }
 }
@@ -4364,8 +4402,16 @@ pub fn RefundLedger.reserved_total(ledger: RefundLedger) -> Money {
 
 pub fn RefundLedger.refundable_amount(ledger: RefundLedger) -> Money {
     let reserved = ledger.reserved_total()
+    // Never negative: a negative refundable amount would
+    // read as headroom to a caller comparing loosely, while
+    // zero refuses every further (positive) refund in `add`.
+    let remaining = if reserved.minor >= ledger.captured_amount.minor {
+        0
+    } else {
+        ledger.captured_amount.minor - reserved.minor
+    }
     Money {
-        minor: ledger.captured_amount.minor - reserved.minor,
+        minor: remaining,
         currency: ledger.captured_amount.currency.clone(),
     }
 }

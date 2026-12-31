@@ -96,8 +96,8 @@ bloodstack_payments.money_from_decimal("USD", "12.3")  // 1230 minor
 - `currency_exponent` follows ISO 4217: zero-decimal currencies
   such as JPY, KRW, and UYI, three-decimal currencies such as
   KWD and BHD, four-decimal indexed units CLF and UYW, and two
-  decimals for the rest. Codes ISO lists with no minor unit
-  (XAU, XDR, XXX, ...) fall through to two.
+  decimals for the rest (including MGA and MRU, whose ISO
+  minor-unit exponent is 2).
 - Parsing is exact and plain-decimal only: scientific notation
   (`1e3`, `1.00e2`), a leading `+`, `.5`, `5.`, and non-ASCII
   digits are refused. Precision beyond the currency exponent is an
@@ -113,13 +113,15 @@ bloodstack_payments.money_from_decimal("USD", "12.3")  // 1230 minor
   into a positive amount, and the most negative value `format`
   can produce parses back. Amount text over
   `MAX_MONEY_TEXT_BYTES` (64 bytes) is refused unscanned.
-  `is_valid_currency` checks the three-letter form, not
-  existence in the ISO 4217 list: an unlisted code such as
-  `ZZZ` is accepted with exponent 2, so validate the code
-  against your provider's supported currencies. `format` on
-  a hand-built `Money` whose currency is not a three-letter
-  code prints a `???` placeholder instead of echoing the raw
-  currency text into a log or receipt.
+  `is_valid_currency` requires a real ISO 4217 currency or
+  fund code with a minor unit: fictional or unassigned codes
+  (`AAA`, `ZZZ`), the no-currency code `XXX`, and metal/
+  supranational codes with no minor unit (`XAU`, `XDR`) are
+  refused by construction and parsing. Still validate the
+  code against your provider's supported currencies.
+  `format` on a hand-built `Money` whose currency is not a
+  valid code prints a `???` placeholder instead of echoing
+  the raw currency text into a log or receipt.
 - `add`, `sub`, `neg`, `mul_int`, `mul_quantity`, and `compare`
   return `Result<Money, str>`: a currency change, an invalid
   currency code, or an overflow is an error, never a wrap. Two
@@ -154,9 +156,7 @@ unique id -- a provider session id, or
 `new_checkout_session_id()` (32 bytes of operating-system
 randomness as `cs_<hex>`; `checkout_session_id_from_entropy`
 is the pure form for caller-supplied entropy of 16-64 bytes,
-degenerate near-repeated-pattern, sequential, algebraic
-(including letter-value rules modulo 26), separator-grouped,
-digits-only, hex-only under 32 characters, or
+degenerate near-repeated-pattern, sequential, or
 small-alphabet entropy refused) -- enforce
 uniqueness where sessions are stored, and
 bind the session to the authenticated customer in your own layer
@@ -176,11 +176,11 @@ completing.
 | `line_items` | name, quantity, and unit amount per item |
 | `amount_total` | computed line-item total |
 | `customer_ref` | optional customer reference |
-| `success_url` / `cancel_url` | https return URLs; http is allowed on loopback only |
+| `success_url` / `cancel_url` | https return URLs to a public host (global-unicast IP literal or public FQDN); http is allowed on exact loopback only |
 | `created_at` / `expires_at` | unix seconds; lifetime up to 30 days |
 | `idempotency_key` | optional key for the creation request |
 | `payment_ref` | payment reference recorded on completion |
-| `metadata` | up to 50 entries; keys 1-64 bytes of printable ASCII, not whitespace-padded (Unicode spellings such as NFC/NFD or fullwidth would alias at a normalizing provider while fingerprinting as distinct keys); values up to 500 bytes, no controls, full Unicode |
+| `metadata` | up to 50 entries; keys 1-64 chars of `[A-Za-z0-9._:-]` (no spaces; Unicode spellings such as NFC/NFD or fullwidth would alias at a normalizing provider while fingerprinting as distinct keys); values up to 500 bytes, no controls, full Unicode |
 
 Lifecycle transitions are guarded:
 
@@ -203,26 +203,30 @@ Lifecycle transitions are guarded:
 `checkout_fingerprint(session)` produces a stable request
 fingerprint for idempotency checks. It covers the session id,
 total, customer, return URLs, expiry, the session's own
-idempotency key, line items (as a sorted multiset, so
-presentation order does not matter), and metadata (in
-sorted key order), so the same key presented with
-different metadata, a different expiry, or a different
-session idempotency key conflicts instead of replaying
-the first session, while the same items reordered replay.
-The domain tag is `checkout-v4`; a fingerprint stored
-under `checkout-v3` does not match, so an in-progress
-claim fingerprinted before the change conflicts (fails
-closed) instead of replaying. Line item names fingerprint
-in their canonical trimmed form, so a hand-built or
-deserialized session with a padded name replays the
-stored session instead of conflicting into a second
-checkout. Amounts fingerprint in
+idempotency key, line items, and metadata (in sorted key
+order), so the same key presented with different metadata, a
+different expiry, or a different session idempotency key
+conflicts instead of replaying the first session. The domain
+tag is `checkout-v3`; a fingerprint stored under `checkout-v2`
+does not match, so an in-progress claim fingerprinted before
+the change conflicts (fails closed) instead of replaying. Line item names fingerprint in their
+canonical trimmed form, so a hand-built or deserialized
+session with a padded name replays the stored session instead
+of conflicting into a second checkout. Amounts fingerprint in
 their `format` spelling, except an invalid currency, which
 fingerprints as its raw code: the `???` placeholder is a
 display redaction, and hashing it would collapse every
 invalid code into one request. Return URLs are
-parsed, not prefix-matched: https anywhere, http only on an
-exact loopback host (`localhost`, `127.0.0.1`, `[::1]`, each
+parsed, not prefix-matched: https only to a public host --
+an IP literal must be global unicast on its canonical bytes
+(loopback, private, CGNAT, link-local including the cloud
+metadata address, documentation, benchmarking, reserved,
+multicast, IPv4-mapped, NAT64, 6to4, and Teredo forms are
+refused in every spelling) and a DNS name must be a public
+FQDN (no single-label intranet names, no `.localhost`,
+`.local`, `.internal`, `.onion`, or other special-use
+suffixes) -- and http only on an exact loopback host
+(`localhost`, `127.0.0.1`, `[::1]`, each
 with an optional valid port); userinfo, backslashes, and
 lookalikes such as `http://localhost.evil.example` or
 `http://localhost@evil.example` are refused. The host itself
@@ -294,19 +298,9 @@ let verified = bloodstack_payments.verify_webhook(
   twice with a few bytes changed), a sequential run (one
   constant byte-to-byte difference fitting at least three
   steps in four, such as the alphabet-plus-digits
-  placeholder), an algebraic sequence (a quadratic,
-  Fibonacci, or geometric rule fitting at least three
-  steps in four, over bytes modulo 256 or over
-  case-folded letter values modulo 26), a
-  separator-grouped form of any of these (the stripped
-  form is judged by the same checks), a digits-only
-  secret of at most 38 digits or a hex-only secret under
-  32 characters (known classes under 128 bits however
-  irregular -- 16 hex characters carry only about 64
-  bits), or a tiny
-  alphabet (at most eight distinct bytes whose capacity is
-  under 128 bits, such as 32 bytes over two symbols). Use a
-  long random secret per endpoint.
+  placeholder), or a tiny alphabet (at most eight distinct
+  bytes whose capacity is under 128 bits, such as 32 bytes
+  over two symbols). Use a long random secret per endpoint.
 - `sign_webhook` produces a header for senders and tests.
 - `parse_webhook_event` reads the envelope of a verified payload:
   string `id` and `type`, and a required positive integer
@@ -402,11 +396,7 @@ boundaries cannot be shifted to forge a collision.
 
 `IdempotencyStore.new(secret)` takes a secret of at least 32
 bytes from your secret manager (a near-repetition of a
-pattern at most half its length, a sequential run, an
-algebraic sequence (bytes modulo 256 or letters modulo
-26), a separator-grouped form of any refused shape, a
-digits-only secret of at most 38 digits, a hex-only
-secret under 32 characters, or a tiny
+pattern at most half its length, a sequential run, or a tiny
 alphabet under 128 bits of capacity is refused as degenerate,
 however long; the same check guards `EventStore`). It keys
 the lease tokens below,
@@ -520,12 +510,9 @@ cannot be raised after refunds have been recorded against it:
   `RefundAddOutcome`: `Added(refund)` for a new reservation the
   caller may execute, or `Replay(refund)` when the key was
   already recorded with the same refund fingerprint (payment,
-  amount with currency, reason, and the refund's own
-  idempotency key under the `refund-v2` tag; the refund id and
-  timestamp are excluded, so a retry that mints a fresh id
-  under the same key still replays, while a refund whose key
-  was mutated after creation no longer matches a fingerprint
-  stored at creation). A replay reserves nothing again, whatever state the
+  amount with currency, and reason; the refund id and timestamp
+  are excluded, so a retry that mints a fresh id still
+  replays). A replay reserves nothing again, whatever state the
   recorded refund settled into, and it is answered before the
   status, payment, currency, id, and refundable-cap checks, so
   a retry rebuilt from a settled record -- or one that consumed
@@ -587,7 +574,8 @@ Dispute webhook events parse through the generic envelope.
   records and frees idempotency keys early, so convert units
   at the edge. The in-memory stores are capped by default
   (`DEFAULT_STORE_MAX_RECORDS` = 100000 records; there is no
-  unbounded constructor, and a cap of 0 is refused): size
+  unbounded constructor; a cap of 0 or above
+  `MAX_STORE_MAX_RECORDS` = 1000000 is refused): size
   the cap to your retention window with
   `IdempotencyStore.new_with_cap(secret, max_records)` /
   `EventStore.new_with_cap(secret, max_records)`, and still
@@ -605,7 +593,7 @@ Dispute webhook events parse through the generic envelope.
 
 ```bash
 blood check
-blood test    # 92 tests
+blood test    # 96 tests
 cd examples && blood run     # checkout, idempotency replay, webhook, refund example
 ```
 

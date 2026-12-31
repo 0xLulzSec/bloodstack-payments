@@ -42,7 +42,8 @@ pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
         }
     }
     std.sys.Stdio.write_out("session ${session.id}: ${session.amount_total.format()} (${session.status.name()})\n")?
-    std.sys.Stdio.write_out("idempotency key: ${key}\n")?
+    // The idempotency key and lease token are bearer values:
+    // never print or log them, even in an example.
 
     // In a real deployment the store secret comes from a secret
     // manager; it keys the lease tokens that fence each claim.
@@ -181,7 +182,7 @@ pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
 fn decision_name(result: Result<IdempotencyDecision, str>) -> str {
     match result {
         .Ok(.Replay(ref)) => "replay of ${ref}",
-        .Ok(.Started(lease)) => "started (fencing token ${lease.fencing_token})",
+        .Ok(.Started(_lease)) => "started",
         .Ok(decision) => decision.name(),
         .Err(m) => "error: ${m}",
     }

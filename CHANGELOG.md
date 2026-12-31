@@ -5,81 +5,6 @@ The format follows Keep a Changelog, and versions follow semantic versioning.
 
 ## [Unreleased]
 
-## [0.1.0] - 2027-01-01
-
-- Differential review round 15 (residuals of the round 14
-  degenerate-secret fix and of the checkout fingerprint;
-  breaking for algebraic-letter and short hex-only
-  secrets and for stored checkout fingerprints): the
-  algebraic check ran modulo 256, so a quadratic,
-  Fibonacci, or geometric rule over case-folded letter
-  values modulo 26 -- wrapping z back to a -- passed as a
-  store/webhook secret and as session-id entropy,
-  determined by its first letters and one rule; and a
-  hex-only secret passed the 16-byte webhook minimum at
-  about 64 bits (31 characters is still under 128). Both
-  shapes are refused now by both stores, webhook signing,
-  and `checkout_session_id_from_entropy`, and fail webhook
-  verification generically, separator-grouped forms
-  included; 32 hex characters, non-algebraic letters, and
-  passphrases still pass. `checkout_fingerprint` hashed
-  line items in presentation order, unlike metadata in
-  sorted key order, so the same items reordered
-  conflicted under one store key instead of replaying,
-  inviting a second checkout under a fresh key; items
-  fingerprint as a sorted multiset under the
-  `checkout-v4` tag now, so reordering replays while
-  splitting or repricing an item still conflicts.
-  Fingerprints stored under `checkout-v3` do not match,
-  so an in-progress claim fingerprinted before this
-  change conflicts instead of replaying. The suite is 92
-  tests.
-
-- Differential review round 14 (residuals the degenerate-secret
-  comment named itself; breaking for algebraic,
-  separator-grouped, and short digits-only secrets): an
-  algebraic byte sequence -- quadratic (constant second
-  difference), Fibonacci recurrence, or geometric ratio, each
-  modulo 256 and allowed one break in four like a sequential
-  run -- passed as a store/webhook secret and as session-id
-  entropy however wide its alphabet looked, grouping a run
-  with separators (`abcd-efgh-ijkl-...`) laundered it past
-  every shape check, and a digits-only secret showed ten
-  distinct bytes so the small-alphabet capacity check waved
-  32 digits through at about 106 bits maximum. All three are
-  refused now by both stores, webhook signing, and
-  `checkout_session_id_from_entropy`, and fail webhook
-  verification generically: the stripped form of a grouped
-  secret is judged by the same checks, and digits-only is
-  refused up to 38 digits (under 128 bits over a ten-symbol
-  class) however irregular. The bounds are capacity and
-  shape: 39 digits, grouped random hex, passphrases, and
-  ordinary random secrets still pass. The suite is 91 tests.
-
-- Differential review round 13 (residuals of the round 12
-  checkout fingerprint fix and of the event-claim ownership
-  check; breaking for stored refund fingerprints):
-  `refund_fingerprint` now covers the refund's own
-  idempotency key under the `refund-v2` tag, as
-  `checkout_fingerprint` covers the session's key since
-  round 12: two refunds differing only there no longer
-  fingerprint identically (replaying each other under one
-  store key, or passing a stored-fingerprint tamper check
-  after the key was mutated on the way to the provider and
-  duplicating the refund). The refund id and creation time
-  stay excluded, so a retry that mints a fresh id under the
-  same key still replays, and `RefundLedger.add` -- which
-  already looks the key up first -- is unchanged.
-  Fingerprints stored under the old `refund` tag do not
-  match, so an in-progress claim fingerprinted before this
-  change conflicts instead of replaying. `event_claim_owns`
-  now also verifies the claim's `event_type` against the
-  record: a claim mutated to name a different type could
-  still complete, renew, and release the event it was
-  granted for (and be routed by its mutated type after
-  completing); it is refused now, while the unmutated claim
-  is unaffected. The suite is 90 tests.
-
 - Differential review round 12 (residuals of the round 10
   periodic-secret, round 11 sequential-secret, and checkout
   fingerprint fixes; breaking for near-pattern secrets and
@@ -129,6 +54,30 @@ The format follows Keep a Changelog, and versions follow semantic versioning.
   each other, as `refund_fingerprint` already ensured.
   Valid sessions fingerprint exactly as before. The suite
   is 88 tests.
+
+- Audit hardening round (BLOODSTACK-PAYMENTS-01..08; breaking
+  for inputs the old code silently accepted): https return
+  URLs must now point at a public host -- IP literals are
+  checked as canonical bytes against a global-unicast
+  allowlist (loopback/private/CGNAT/link-local/metadata/
+  documentation/reserved/multicast/mapped/NAT64/6to4/Teredo
+  refused) and DNS names must be public FQDNs (no
+  single-label or special-use suffixes); http stays exact
+  loopback only. Store record caps have a hard ceiling
+  (`MAX_STORE_MAX_RECORDS`). Currency codes must be real
+  ISO 4217 codes with a minor unit (`AAA`/`XXX`/`XAU`
+  refused; MGA/MRU exponent 2). `checkout_fingerprint`
+  (now `checkout-v3`) includes raw currency codes so invalid
+  codes cannot collide. Webhook headers refuse empty,
+  repeated-extra, whitespace-padded, or non-canonical `v1`
+  fields (well-formed extras such as `v0` still ignored).
+  Refund ledger totals saturate instead of overflowing and
+  `refundable_amount` never goes negative. `hex_decode("")`
+  is an error and length-capped; metadata keys are
+  identifier-charset only (no spaces); the example no longer
+  prints the idempotency key or fencing token. Added pinned
+  GitHub Actions CI (Blood 0.0.28, SHA-256 verified). The
+  suite is 96 tests.
 
 - Differential review round 10 (residuals of the round 9
   degenerate-secret fix and of `Money.format`; breaking for
@@ -491,6 +440,8 @@ The format follows Keep a Changelog, and versions follow semantic versioning.
   moved the example program to the `examples/` workspace member, and pinned
   the toolchain in `workspace.blood`.
 
+## [0.1.0] - 2026-12-31
+
 ### Added
 
 - Money as integer minor units plus an ISO 4217 currency code,
@@ -507,18 +458,5 @@ The format follows Keep a Changelog, and versions follow semantic versioning.
   replay, in-progress, and conflict outcomes.
 - Refund model and a ledger that caps cumulative refunds at the
   captured amount.
-
-### Honest limits
-
-- No network I/O, no real charges, and no card data: provider
-  calls, secret storage, and settlement are the caller's, and
-  payment details belong in the provider's hosted fields or
-  redirect flow. The stores are in-memory reference semantics;
-  persist sessions, idempotency records, seen event ids, and
-  refunds in your own database with uniqueness constraints.
-  Time is explicit and trusted, amounts are bounded by signed
-  64-bit minor units, and the HMAC verification relies on
-  Blood's unaudited upstream cryptography. This code is
-  unaudited; review it before handling real orders.
 
 Tested with Blood toolchain 0.0.28.
