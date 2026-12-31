@@ -9,9 +9,9 @@ permissions:
 
 jobs:
   ci:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
       - name: Install Blood 0.0.28
         run: |
           set -euo pipefail
@@ -25,6 +25,8 @@ jobs:
           chmod +x "$blood_bin"
           echo "$(dirname "$blood_bin")" >> "$GITHUB_PATH"
       - name: Check
-        run: blood check
+        run: |
+          blood check .
+          blood check examples
       - name: Test
-        run: blood test
+        run: blood test .
