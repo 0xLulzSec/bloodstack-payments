@@ -15,7 +15,11 @@ namespace bloodstack_payments
 // - Webhook signature verification: HMAC-SHA256 over
 //   "<timestamp>.<payload>", compared in constant time, with a
 //   replay window around the caller-supplied current time, plus
-//   event parsing and duplicate-delivery detection.
+//   event parsing (every parser refuses a duplicate JSON
+//   key at any depth, so `data` cannot be read two ways) and
+//   a two-phase (claim, then complete or release)
+//   duplicate-delivery guard, so a handler that fails or
+//   crashes never silently swallows an event.
 // - Idempotency keys: validation, deterministic derivation, request
 //   fingerprints, and an in-memory store that distinguishes a fresh
 //   attempt, a replay of a finished attempt, an attempt still in
@@ -24,7 +28,9 @@ namespace bloodstack_payments
 //   renew, or release the claim, and an in-progress claim is never
 //   taken over or pruned merely because its lease time passed.
 // - A refund model and a ledger that caps cumulative refunds at
-//   the captured amount.
+//   the captured amount and recorded refunds per capture at
+//   MAX_REFUNDS_PER_LEDGER. No dispute/chargeback model: a
+//   chargeback reverses the capture outside the ledger.
 //
 // Time is explicit: callers pass unix seconds (`now`) wherever a
 // decision depends on it, so every rule here is deterministic and
@@ -40,6 +46,61 @@ namespace bloodstack_payments
 pub const DEFAULT_WEBHOOK_TOLERANCE_SECONDS: i64 = 300
 pub const MAX_WEBHOOK_TOLERANCE_SECONDS: i64 = 3600
 pub const DEFAULT_IDEMPOTENCY_TTL_SECONDS: i64 = 86400
+// Hard cap on webhook payloads, enforced in verify before any
+// HMAC work and again in event parsing, so an oversized delivery
+// costs a length check instead of CPU and memory.
+pub const MAX_WEBHOOK_PAYLOAD_BYTES: u64 = 1048576
+// Oldest event `EventStore.claim` will newly claim, and how far
+// ahead of the claim time its creation time may sit. Matches the
+// widest freshness/retention window this package supports
+// (30 days), so an event too old to pass any freshness check --
+// or dated implausibly in the future -- cannot be claimed (and
+// handled) just because its completed record was pruned or the
+// caller skipped `parse_verified_webhook_event`.
+pub const MAX_EVENT_AGE_SECONDS: i64 = 2592000
+pub const MAX_EVENT_FUTURE_SKEW_SECONDS: i64 = 3600
+// Bounds on caller-supplied collections and text, so validating
+// or fingerprinting a checkout cannot be made arbitrarily
+// expensive: at most this many line items per checkout, and a
+// money amount written out in at most this many bytes (the
+// longest legitimate form, "-USD 92233720368547758.08", is 25).
+pub const MAX_CHECKOUT_LINE_ITEMS: u64 = 1000
+pub const MAX_MONEY_TEXT_BYTES: u64 = 64
+// Bounds on the fields identifying one operation for
+// `derive_idempotency_key`, so deriving a key cannot be made to
+// hash an unbounded caller-supplied list. Identifying fields are
+// references and amounts (an order id, a total), never payloads:
+// fingerprint a large request first and pass the fingerprint.
+pub const MAX_IDEMPOTENCY_DERIVE_FIELDS: u64 = 64
+pub const MAX_IDEMPOTENCY_DERIVE_FIELD_BYTES: u64 = 1024
+// Bounds on recorded refunds per captured payment and on the
+// secrets one webhook endpoint accepts at once. `RefundLedger`
+// scans its refunds on every `add`/`settle`/lookup, and failed
+// refunds release their reservation, so without a count cap a
+// caller (or an attacker driving refund attempts) could grow
+// one ledger without bound and make every later operation scan
+// it all. The cap counts every recorded refund, settled or not;
+// a replay of a recorded key is still answered at the cap.
+// Webhook verification computes one HMAC per accepted secret,
+// so the rotation list is capped too: current plus previous is
+// the intended shape, four leaves room for a staged roll.
+pub const MAX_REFUNDS_PER_LEDGER: u64 = 1000
+pub const MAX_WEBHOOK_SECRETS: u64 = 4
+// Deepest container nesting `validate_json_no_duplicate_keys`
+// (and so the strict envelope parsers) will scan. The scan is
+// recursive, so depth is capped well below any stack limit;
+// provider event payloads nest a handful of levels. Deeper
+// input is refused, never partially scanned.
+pub const MAX_WEBHOOK_JSON_DEPTH: u64 = 64
+// Default record cap for `IdempotencyStore.new` and
+// `EventStore.new`. The in-memory stores are reference
+// semantics, but a default with no bound lets distinct
+// keys/event ids (in-progress claims are never pruned) grow
+// memory without limit when a caller forgets to bound them,
+// so the default fails closed at this many records and
+// `new_with_cap` sizes it to the retention window. Recorded
+// keys/events still answer at the cap; nothing is evicted.
+pub const DEFAULT_STORE_MAX_RECORDS: u64 = 100000
 
 const I64_MAX: i64 = 9223372036854775807
 const I64_MIN: i64 = -9223372036854775807 - 1
@@ -61,15 +122,251 @@ fn is_upper(b: u8) -> bool { b >= 65 && b <= 90 }
 fn is_lower(b: u8) -> bool { b >= 97 && b <= 122 }
 fn is_alpha(b: u8) -> bool { is_upper(b) || is_lower(b) }
 
+// ASCII controls plus the UTF-8 encodings of the Unicode
+// controls that survive a byte-wise check: C1 controls
+// (U+0080-U+009F), the soft hyphen (U+00AD), the Arabic letter
+// mark (U+061C), zero-width space (U+200B), bidi marks and
+// overrides (U+200E/U+200F, U+202A-U+202E, U+2066-U+2069), the
+// word joiner (U+2060), line/paragraph separators
+// (U+2028/U+2029), and the BOM (U+FEFF). The remaining
+// invisible format characters are refused too: the combining
+// grapheme joiner (U+034F), the Mongolian vowel separator
+// (U+180E), the invisible math operators (U+2061-U+2064), the
+// deprecated format controls (U+206A-U+206F), the interlinear
+// annotation anchors (U+FFF9-U+FFFB, which can hide the text
+// between them), the tag block (U+E0000-U+E007F, which
+// encodes invisible text; this also refuses subdivision-flag
+// emoji sequences in these fields), and every variation
+// selector: U+FE00-U+FE0F, the supplement U+E0100-U+E01EF,
+// and the Mongolian free variation selectors U+180B-U+180F.
+// The rest of the Unicode default-ignorable set is refused
+// too -- Hangul fillers U+115F/U+1160, Khmer inherent
+// U+17B4/U+17B5, Hangul filler U+3164, halfwidth filler
+// U+FFA0, specials U+FFF0-U+FFF8, shorthand format controls
+// U+1BCA0-U+1BCA3, musical format controls U+1D173-U+1D182,
+// and the whole tag/variation-selector plane U+E0000-U+E0FFF
+// including its unassigned ranges -- so a field cannot be
+// made of, or padded with, characters that render as
+// nothing while fingerprinting as different text. ZWNJ/ZWJ
+// are the deliberate exception (they join real text);
+// `trim_text` strips them at the edges of a name/reason and
+// identifier-like fields refuse them outright.
+// A variation selector is invisible on its own and changes
+// nothing a reader can see after most bases, so two strings
+// differing only by one render identically while
+// fingerprinting, storing, and deduplicating as different
+// text. Refusing the whole class also refuses emoji
+// presentation sequences ("<U+2764><U+FE0F>"); the base
+// character without the selector stays valid, as it did for
+// subdivision flags. A refund reason, line
+// item name, or metadata value carrying U+202E displays as
+// different text than it contains (Trojan-Source style), an
+// invisible U+200B/U+00AD/U+2060 makes two different strings
+// render identically, and U+2028 breaks log lines in viewers
+// that honor it, so fields guarded by this check refuse them
+// like ASCII controls. Ordinary non-ASCII text (accents, CJK,
+// emoji, including ZWNJ/ZWJ joining) is unaffected.
 fn has_control(s: str) -> bool {
     let i: u64 = 0
     loop {
         if i >= s.len() { break }
         let b = s.byte(i)
         if b < 32 || b == 127 { return true }
+        if b == 194 && i + 1 < s.len() {
+            let b2 = s.byte(i + 1)
+            // C1 controls and the soft hyphen U+00AD.
+            if (b2 >= 128 && b2 <= 159) || b2 == 173 { return true }
+        }
+        // Combining grapheme joiner U+034F.
+        if b == 205 && i + 1 < s.len() && s.byte(i + 1) == 143 {
+            return true
+        }
+        // Hangul fillers U+115F/U+1160, Khmer inherent
+        // U+17B4/U+17B5, Mongolian free variation selectors
+        // U+180B-U+180F, and the vowel separator U+180E.
+        if b == 225 && i + 2 < s.len() {
+            let b2 = s.byte(i + 1)
+            let b3 = s.byte(i + 2)
+            if (b2 == 133 && (b3 == 159 || b3 == 160))
+                || (b2 == 158 && (b3 == 180 || b3 == 181))
+                || (b2 == 160 && b3 >= 139 && b3 <= 143) {
+                return true
+            }
+        }
+        // Hangul filler U+3164.
+        if b == 227 && i + 2 < s.len()
+            && s.byte(i + 1) == 133 && s.byte(i + 2) == 164 {
+            return true
+        }
+        // Arabic letter mark U+061C.
+        if b == 216 && i + 1 < s.len() && s.byte(i + 1) == 156 {
+            return true
+        }
+        if b == 226 && i + 2 < s.len() {
+            let b2 = s.byte(i + 1)
+            let b3 = s.byte(i + 2)
+            // U+200B (zero-width space), U+200E/U+200F,
+            // U+2028/U+2029, U+202A-U+202E. ZWNJ/ZWJ
+            // (U+200C/U+200D) stay allowed: they join real text.
+            if b2 == 128 && (b3 == 139 || b3 == 142 || b3 == 143
+                || (b3 >= 168 && b3 <= 174)) { return true }
+            // U+2060 (word joiner), U+2061-U+2064 (invisible
+            // math operators), U+2066-U+2069 (bidi isolates),
+            // and U+206A-U+206F (deprecated format controls).
+            if b2 == 129 && (b3 == 160
+                || (b3 >= 161 && b3 <= 164)
+                || (b3 >= 166 && b3 <= 175)) { return true }
+        }
+        if b == 239 && i + 2 < s.len() {
+            let b2 = s.byte(i + 1)
+            let b3 = s.byte(i + 2)
+            // Variation selectors U+FE00-U+FE0F, BOM U+FEFF,
+            // halfwidth filler U+FFA0, specials U+FFF0-U+FFF8,
+            // and interlinear annotation anchors U+FFF9-U+FFFB.
+            if (b2 == 184 && b3 >= 128 && b3 <= 143)
+                || (b2 == 187 && b3 == 191)
+                || (b2 == 190 && b3 == 160)
+                || (b2 == 191 && b3 >= 176 && b3 <= 187) {
+                return true
+            }
+        }
+        // Shorthand format controls U+1BCA0-U+1BCA3 and
+        // musical format controls U+1D173-U+1D182.
+        if b == 240 && i + 3 < s.len() {
+            let b2 = s.byte(i + 1)
+            let b3 = s.byte(i + 2)
+            let b4 = s.byte(i + 3)
+            if (b2 == 155 && b3 == 178 && b4 >= 160 && b4 <= 163)
+                || (b2 == 157
+                    && ((b3 == 133 && b4 >= 179)
+                        || (b3 == 134 && b4 <= 130))) {
+                return true
+            }
+        }
+        // The tag/variation-selector plane U+E0000-U+E0FFF:
+        // tags (invisible encoded text; this also refuses
+        // subdivision-flag emoji), the variation-selector
+        // supplement, and the unassigned ranges between them,
+        // all default-ignorable.
+        if b == 243 && i + 3 < s.len() && s.byte(i + 1) == 160
+            && s.byte(i + 2) >= 128 && s.byte(i + 2) <= 191 {
+            return true
+        }
         i = i + 1
     }
     false
+}
+
+// Byte length of the Unicode space starting at `i`, or 0:
+// U+00A0, U+1680, U+2000-U+200A, U+202F, U+205F, U+3000.
+// Blood's `trim` is ASCII-only, so without this a line item
+// named only with no-break spaces passed the empty-name check,
+// and a name padded with them fingerprinted as a different
+// item from its trimmed form while a provider that trims
+// Unicode whitespace stored the trimmed one. Internal Unicode
+// spaces stay data (French and CJK typography use them).
+fn unicode_space_len_at(s: str, i: u64) -> u64 {
+    if i >= s.len() { return 0 }
+    let b = s.byte(i)
+    if b == 194 && i + 1 < s.len() && s.byte(i + 1) == 160 {
+        return 2
+    }
+    if i + 2 >= s.len() { return 0 }
+    let b2 = s.byte(i + 1)
+    let b3 = s.byte(i + 2)
+    if b == 225 && b2 == 154 && b3 == 128 { return 3 }
+    if b == 226 && b2 == 128
+        && ((b3 >= 128 && b3 <= 138) || b3 == 175) { return 3 }
+    if b == 226 && b2 == 129 && b3 == 159 { return 3 }
+    if b == 227 && b2 == 128 && b3 == 128 { return 3 }
+    0
+}
+
+// ZWNJ/ZWJ (U+200C/U+200D): allowed inside free text, where
+// they join real characters, refused in identifier-like
+// fields (an event type), and stripped at the edges of a
+// trimmed name/reason, where they only pad invisibly.
+fn joiner_len_at(s: str, i: u64) -> u64 {
+    if i + 2 < s.len() && s.byte(i) == 226
+        && s.byte(i + 1) == 128
+        && (s.byte(i + 2) == 140 || s.byte(i + 2) == 141) {
+        return 3
+    }
+    0
+}
+
+fn has_joiner(s: str) -> bool {
+    let i: u64 = 0
+    loop {
+        if i >= s.len() { break }
+        if joiner_len_at(s, i) > 0 { return true }
+        i = i + 1
+    }
+    false
+}
+
+fn has_unicode_space(s: str) -> bool {
+    let i: u64 = 0
+    loop {
+        if i >= s.len() { break }
+        if unicode_space_len_at(s, i) > 0 { return true }
+        i = i + 1
+    }
+    false
+}
+
+// Trim ASCII and Unicode whitespace from both ends: the
+// canonical form of a line item name and a refund reason,
+// wherever they are stored, validated, or fingerprinted.
+fn trim_text(s: str) -> str {
+    let start: u64 = 0
+    loop {
+        if start >= s.len() { break }
+        let b = s.byte(start)
+        if b == 32 || (b >= 9 && b <= 13) {
+            start = start + 1
+            continue
+        }
+        let width = unicode_space_len_at(s, start)
+        if width > 0 {
+            start = start + width
+            continue
+        }
+        // A joiner at the edge joins nothing: it is invisible
+        // padding, so the canonical form strips it (and a
+        // name/reason of only joiners trims to empty).
+        let joiner = joiner_len_at(s, start)
+        if joiner == 0 { break }
+        start = start + joiner
+    }
+    let end = s.len()
+    loop {
+        if end <= start { break }
+        let b = s.byte(end - 1)
+        if b == 32 || (b >= 9 && b <= 13) {
+            end = end - 1
+            continue
+        }
+        // A Unicode space is 2-3 bytes ending at `end`; check
+        // each possible start so a multibyte character whose
+        // last byte coincides is not mistaken for one.
+        let stripped = false
+        if end >= start + 3
+            && joiner_len_at(s, end - 3) == 3 {
+            end = end - 3
+            stripped = true
+        } else if end >= start + 2
+            && unicode_space_len_at(s, end - 2) == 2 {
+            end = end - 2
+            stripped = true
+        } else if end >= start + 3
+            && unicode_space_len_at(s, end - 3) == 3 {
+            end = end - 3
+            stripped = true
+        }
+        if !stripped { break }
+    }
+    s[start..end].clone()
 }
 
 // Identifiers and references: letters, digits, and - _ . : only.
@@ -90,6 +387,46 @@ pub fn is_valid_ref(s: str) -> bool {
 
 fn ref_error(s: str, what: str) -> str {
     if is_valid_ref(s) { "" } else { "${what} must be 1-255 chars of [A-Za-z0-9._:-]" }
+}
+
+// A secret made of one repeated byte ("aaaa...") is
+// degenerate however long it is, like all-same-byte session
+// entropy: length is not entropy, and a shape check that
+// only counts bytes would wave it through as a 32-byte
+// secret. The same holds for any exact repetition of a
+// shorter pattern ("abab...", "abcabc...", a 16-byte half
+// written twice): the whole secret is determined by at most
+// half its bytes, so its entropy is at most half its length
+// however long it is. No shape check can prove a secret is
+// random, but this one can refuse the provably-not-random
+// cases: an exact period of at most half the length (the
+// final repetition may be truncated).
+fn is_degenerate_bytes(secret: Vec<u8>) -> bool {
+    let period: u64 = 1
+    loop {
+        if period * 2 > secret.len() { break }
+        let periodic = true
+        let i: u64 = period
+        loop {
+            if i >= secret.len() { break }
+            if secret[i] != secret[i - period] {
+                periodic = false
+                break
+            }
+            i = i + 1
+        }
+        if periodic { return true }
+        period = period + 1
+    }
+    false
+}
+
+fn is_degenerate_secret_text(secret: str) -> bool {
+    is_degenerate_bytes(bytes_of(secret))
+}
+
+fn is_degenerate_secret_bytes(secret: Vec<u8>) -> bool {
+    is_degenerate_bytes(secret)
 }
 
 fn hex_digit(n: u8) -> u8 {
@@ -174,19 +511,30 @@ pub fn is_valid_currency(code: str) -> bool {
 }
 
 // Minor units per major unit, as a power of ten, following
-// ISO 4217: zero-decimal and three-decimal currencies are listed,
-// everything else uses two.
+// ISO 4217: zero-, three-, and four-decimal currencies are
+// listed, everything else uses two. The four-decimal codes are
+// the indexed units CLF (Chile) and UYW (Uruguay); treating
+// them as two-decimal misstates every amount by 100x. UYI
+// (Uruguay's other indexed unit) is zero-decimal. Codes ISO
+// lists with no minor unit at all (XAU, XDR, XXX, ...) and
+// unlisted codes fall through to two: `is_valid_currency`
+// checks form, not existence, so validate the code against
+// your provider's supported currencies.
 pub fn currency_exponent(code: str) -> u64 {
     let c = normalize_currency(code)
     if c == "BIF" || c == "CLP" || c == "DJF" || c == "GNF"
         || c == "ISK" || c == "JPY" || c == "KMF" || c == "KRW"
-        || c == "PYG" || c == "RWF" || c == "UGX" || c == "VND"
-        || c == "VUV" || c == "XAF" || c == "XOF" || c == "XPF" {
+        || c == "PYG" || c == "RWF" || c == "UGX" || c == "UYI"
+        || c == "VND" || c == "VUV" || c == "XAF" || c == "XOF"
+        || c == "XPF" {
         return 0
     }
     if c == "BHD" || c == "IQD" || c == "JOD" || c == "KWD"
         || c == "LYD" || c == "OMR" || c == "TND" {
         return 3
+    }
+    if c == "CLF" || c == "UYW" {
+        return 4
     }
     2
 }
@@ -212,6 +560,12 @@ pub fn Money.is_positive(m: Money) -> bool { m.minor > 0 }
 pub fn Money.is_negative(m: Money) -> bool { m.minor < 0 }
 
 fn same_currency(a: Money, b: Money) -> Result<(), str> {
+    // Two invalid codes both normalize to "" and must not compare
+    // as the same currency: Money { currency: "US" } is not money
+    // in the same currency as Money { currency: "EU" }.
+    if !is_valid_currency(a.currency) || !is_valid_currency(b.currency) {
+        return .Err("currency must be a three-letter ISO 4217 code")
+    }
     if normalize_currency(a.currency) != normalize_currency(b.currency) {
         return .Err("currency mismatch: ${a.currency} vs ${b.currency}")
     }
@@ -269,6 +623,9 @@ pub fn Money.sub(a: Money, b: Money) -> Result<Money, str> {
 }
 
 pub fn Money.neg(m: Money) -> Result<Money, str> {
+    if !is_valid_currency(m.currency) {
+        return .Err("currency must be a three-letter ISO 4217 code")
+    }
     match checked_neg(m.minor) {
         .Ok(v) => .Ok(Money { minor: v, currency: normalize_currency(m.currency) }),
         .Err(e) => .Err(e.clone()),
@@ -276,6 +633,9 @@ pub fn Money.neg(m: Money) -> Result<Money, str> {
 }
 
 pub fn Money.mul_int(m: Money, factor: i64) -> Result<Money, str> {
+    if !is_valid_currency(m.currency) {
+        return .Err("currency must be a three-letter ISO 4217 code")
+    }
     match checked_mul(m.minor, factor) {
         .Ok(v) => .Ok(Money { minor: v, currency: normalize_currency(m.currency) }),
         .Err(e) => .Err(e.clone()),
@@ -299,7 +659,8 @@ pub fn Money.compare(a: Money, b: Money) -> Result<i64, str> {
 }
 
 pub fn Money.eq(a: Money, b: Money) -> bool {
-    a.minor == b.minor
+    is_valid_currency(a.currency) && is_valid_currency(b.currency)
+        && a.minor == b.minor
         && normalize_currency(a.currency) == normalize_currency(b.currency)
 }
 
@@ -328,10 +689,17 @@ fn pad_left(s: str, width: u64) -> str {
     out
 }
 
-// "USD 12.34", "JPY 500", "KWD 1.234", "-USD 0.05".
+// "USD 12.34", "JPY 500", "KWD 1.234", "-USD 0.05". A
+// hand-built Money whose currency is not a three-letter
+// code formats with a "???" placeholder, never the raw
+// currency text: echoing it would let a crafted currency
+// ("USD\nFAKE 999.00", "", "JPYX") inject a fake amount
+// line into whatever log or receipt prints the format, or
+// misstate the exponent. Validate with `Money.new` /
+// `is_valid_currency` before formatting amounts that matter.
 pub fn Money.format(m: Money) -> str {
     let c = normalize_currency(m.currency)
-    let code = if c.is_empty() { m.currency.clone() } else { c }
+    let code = if c.is_empty() { "???" } else { c }
     let exp = currency_exponent(code)
     let mag = magnitude(m.minor)
     let sign = if m.minor < 0 { "-" } else { "" }
@@ -343,9 +711,24 @@ pub fn Money.format(m: Money) -> str {
 }
 
 // Parse a decimal amount in major units for a currency, exactly:
-// "12.34" USD is 1234 minor. Extra precision beyond the currency
-// exponent is rejected instead of rounded.
+// "12.34" USD is 1234 minor. Plain decimal notation only:
+// scientific notation ("1e3", "1.00e2"), a leading "+", ".5",
+// "5.", thousands separators, and non-ASCII digits are refused,
+// so the text a caller logs is the amount that was parsed. Extra precision beyond the currency
+// exponent is rejected instead of rounded -- including trailing
+// zeros ("USD 12.340") and half-way values ("USD 1.005"): this
+// package offers no rounding mode (half-even, half-up, or
+// otherwise), because which mode a provider applies to tax or
+// discount arithmetic is that provider's rule, and silently
+// picking one here would misstate amounts against a provider
+// that picked another. Round explicitly, by your provider's
+// rule, before constructing Money; `Money.split` likewise does
+// not round half-even, it gives the remainder one minor unit at
+// a time to the earliest shares.
 pub fn money_from_decimal(currency: str, amount: str) -> Result<Money, str> {
+    if amount.len() > MAX_MONEY_TEXT_BYTES {
+        return .Err("amount is too long")
+    }
     let c = normalize_currency(currency)
     if c.is_empty() {
         return .Err("currency must be a three-letter ISO 4217 code")
@@ -421,7 +804,16 @@ pub fn money_from_decimal(currency: str, amount: str) -> Result<Money, str> {
 }
 
 // Parse "USD 12.34", "12.34 USD", "-USD 12.34", or "USD -12.34".
+// The sign may appear once, on the code or on the amount, never
+// both: "-USD -12.34" is refused instead of cancelling into a
+// positive amount. The signed form is parsed as a signed amount
+// directly, so the most negative value `format` can produce
+// ("-USD 92233720368547758.08", i64 minimum) parses back instead
+// of overflowing as a positive magnitude first.
 pub fn parse_money(text: str) -> Result<Money, str> {
+    if text.len() > MAX_MONEY_TEXT_BYTES {
+        return .Err("amount is too long")
+    }
     let parts = text.trim().split(" ")
     let tokens = Vec.new<str>()
     for p in parts {
@@ -436,11 +828,10 @@ pub fn parse_money(text: str) -> Result<Money, str> {
         return money_from_decimal(first, second)
     }
     if first.starts_with("-") && is_valid_currency(first[1..first.len()]) {
-        let parsed = money_from_decimal(first[1..first.len()], second)
-        return match parsed {
-            .Ok(m) => m.neg(),
-            .Err(e) => .Err(e.clone()),
+        if second.starts_with("-") || second.starts_with("+") {
+            return .Err("amount sign must appear once")
         }
+        return money_from_decimal(first[1..first.len()], "-${second}")
     }
     if is_valid_currency(second) {
         return money_from_decimal(second, first)
@@ -451,6 +842,9 @@ pub fn parse_money(text: str) -> Result<Money, str> {
 // Split into `parts` shares that sum back to the original. The
 // remainder goes one minor unit at a time to the earliest shares.
 pub fn Money.split(m: Money, parts: u64) -> Result<Vec<Money>, str> {
+    if !is_valid_currency(m.currency) {
+        return .Err("currency must be a three-letter ISO 4217 code")
+    }
     if parts == 0 || parts > 10000 {
         return .Err("parts must be between 1 and 10000")
     }
@@ -494,10 +888,18 @@ pub struct LineItem {
 }
 
 pub fn LineItem.new(name: str, quantity: u64, unit_amount: Money) -> Result<LineItem, str> {
+    // Store the canonical form, like Refund.new: trimmed name and
+    // normalized currency, so a stored item never disagrees in
+    // spelling with the checkout total computed from it ("usd"
+    // items under a "USD" total) when a caller forwards the item
+    // to a provider.
     let item = LineItem {
-        name: name.trim(),
+        name: trim_text(name),
         quantity: quantity,
-        unit_amount: unit_amount.clone(),
+        unit_amount: Money {
+            minor: unit_amount.minor,
+            currency: normalize_currency(unit_amount.currency),
+        },
     }
     let err = item.validate()
     if !err.is_empty() { return .Err(err) }
@@ -505,9 +907,13 @@ pub fn LineItem.new(name: str, quantity: u64, unit_amount: Money) -> Result<Line
 }
 
 pub fn LineItem.validate(item: LineItem) -> str {
-    if item.name.trim().is_empty() { return "line item name is empty" }
-    if item.name.len() > 200 { return "line item name is too long" }
-    if has_control(item.name) { return "line item name contains control characters" }
+    // Validate the canonical (trimmed) name, as `LineItem.new`
+    // stores it: a name of only Unicode spaces is empty, and
+    // padding does not count toward the length cap.
+    let name = trim_text(item.name)
+    if name.is_empty() { return "line item name is empty" }
+    if name.len() > 200 { return "line item name is too long" }
+    if has_control(name) { return "line item name contains control characters" }
     if item.quantity == 0 { return "line item quantity must be positive" }
     if item.quantity > 1000000 { return "line item quantity is too large" }
     if !is_valid_currency(item.unit_amount.currency) {
@@ -520,11 +926,31 @@ pub fn LineItem.validate(item: LineItem) -> str {
 }
 
 pub fn LineItem.total(item: LineItem) -> Result<Money, str> {
+    // Validate first: fields are public, and a hand-built item
+    // must not price itself past the quantity cap, at a negative
+    // unit amount, or with no name just because the caller asked
+    // for its total directly instead of through `checkout_total`
+    // (which always validated).
+    let err = item.validate()
+    if !err.is_empty() { return .Err(err) }
     item.unit_amount.mul_quantity(item.quantity)
 }
 
+// Total of a checkout in one currency: every item must share
+// the currency (a zero-amount item in another currency still
+// mismatches), quantities and unit amounts are validated per
+// item, and both the per-item multiplication and the sum are
+// overflow-checked. There is no tax or discount model and no
+// negative line item: model tax as a positive item and a
+// discount by reducing unit prices, so a checkout total can
+// reach zero (a free checkout, which still completes only with
+// a payment reference) but never below it. A provider minimum
+// charge amount, if any, is the caller's check.
 pub fn checkout_total(items: Vec<LineItem>) -> Result<Money, str> {
     if items.is_empty() { return .Err("checkout needs at least one line item") }
+    if items.len() > MAX_CHECKOUT_LINE_ITEMS {
+        return .Err("checkout holds too many line items")
+    }
     let currency = normalize_currency(items[0].unit_amount.currency)
     let totals = Vec.new<Money>()
     for item in items {
@@ -566,23 +992,291 @@ pub fn parse_checkout_status(name: str) -> Result<CheckoutStatus, str> {
     .Err("unknown checkout status: ${name}")
 }
 
+// The authority (host[:port]) of a URL remainder: everything up
+// to the first path or query delimiter.
+fn url_authority(rest: str) -> str {
+    let i: u64 = 0
+    loop {
+        if i >= rest.len() { break }
+        let b = rest.byte(i)
+        if b == 47 || b == 63 { break }
+        i = i + 1
+    }
+    rest[0..i]
+}
+
+// A decimal TCP port, 1-65535, no leading zeros except none at
+// all ("0" itself is refused as a port).
+fn valid_port(port: str) -> bool {
+    if port.is_empty() || port.len() > 5 { return false }
+    if port.len() > 1 && port.byte(0) == 48 { return false }
+    let value: i64 = 0
+    let i: u64 = 0
+    loop {
+        if i >= port.len() { break }
+        if !is_digit(port.byte(i)) { return false }
+        value = value * 10 + (port.byte(i) - 48).to_i64()
+        i = i + 1
+    }
+    value >= 1 && value <= 65535
+}
+
+// A strict dotted-quad IPv4 address: four decimal octets,
+// 0-255, no leading zeros (a leading zero is octal to some
+// parsers, so "0177.0.0.1" is not one address but two).
+fn valid_ipv4(text: str) -> bool {
+    let parts = text.split(".")
+    if parts.len() != 4 { return false }
+    for part in parts {
+        if part.is_empty() || part.len() > 3 { return false }
+        if part.len() > 1 && part.byte(0) == 48 { return false }
+        let value: i64 = 0
+        let i: u64 = 0
+        loop {
+            if i >= part.len() { break }
+            if !is_digit(part.byte(i)) { return false }
+            value = value * 10 + (part.byte(i) - 48).to_i64()
+            i = i + 1
+        }
+        if value > 255 { return false }
+    }
+    true
+}
+
+// A DNS hostname: labels of 1-63 chars, letters/digits with
+// internal hyphens only, at most 253 chars in total. A host
+// made only of digits and dots is an IPv4 address in every URL
+// parser, never a hostname, so it must be a strict dotted
+// quad: the shorthand and overflow forms those parsers accept
+// or reinterpret ("127.1", "2130706433", "999.1.1.1") are
+// refused here instead of validating as one host and
+// resolving as another.
+// A DNS label in number form: all decimal digits, or a
+// 0x/0X prefix followed by hex digits.
+fn label_is_number_form(label: str) -> bool {
+    if label.is_empty() { return false }
+    if label.len() > 2 && label.byte(0) == 48
+        && (label.byte(1) == 120 || label.byte(1) == 88) {
+        let i: u64 = 2
+        loop {
+            if i >= label.len() { break }
+            if hex_val(label.byte(i)) < 0 { return false }
+            i = i + 1
+        }
+        return true
+    }
+    let i: u64 = 0
+    loop {
+        if i >= label.len() { break }
+        if !is_digit(label.byte(i)) { return false }
+        i = i + 1
+    }
+    true
+}
+
+fn valid_hostname(host: str) -> bool {
+    if host.is_empty() || host.len() > 253 { return false }
+    let numeric = true
+    let i: u64 = 0
+    loop {
+        if i >= host.len() { break }
+        let b = host.byte(i)
+        if !is_digit(b) && b != 46 { numeric = false }
+        i = i + 1
+    }
+    if numeric { return valid_ipv4(host) }
+    // WHATWG URL parsers treat a host whose last label is a
+    // number -- decimal, or 0x-prefixed hex -- as an IPv4
+    // address and parse (or refuse) the whole host as one:
+    // "0x7f000001" and "0x7f.0.0.1" resolve to 127.0.0.1 in a
+    // browser while reading as DNS names here, and
+    // "shop.example.123" is refused there while validating
+    // here. A host that ends in a number is therefore only
+    // valid as the strict dotted quad handled above.
+    let labels = host.split(".")
+    let last_label = labels[labels.len() - 1]
+    if label_is_number_form(last_label) { return false }
+    for label in host.split(".") {
+        if label.is_empty() || label.len() > 63 { return false }
+        if !is_alpha(label.byte(0)) && !is_digit(label.byte(0)) {
+            return false
+        }
+        let last = label.byte(label.len() - 1)
+        if !is_alpha(last) && !is_digit(last) { return false }
+        let j: u64 = 0
+        loop {
+            if j >= label.len() { break }
+            let b = label.byte(j)
+            if !is_alpha(b) && !is_digit(b) && b != 45 {
+                return false
+            }
+            j = j + 1
+        }
+    }
+    true
+}
+
+// Group count of one side of an IPv6 literal (the text before
+// or after "::", or the whole address without compression),
+// or -1 when invalid. Each group is 1-4 hex digits; an
+// embedded dotted-quad IPv4 counts as two groups and may
+// appear only as the final group of the whole address, which
+// the caller states with `ipv4_allowed`.
+fn ipv6_side_groups(side: str, ipv4_allowed: bool) -> i64 {
+    if side.is_empty() { return 0 }
+    let groups = side.split(":")
+    let total: i64 = 0
+    let i: u64 = 0
+    loop {
+        if i >= groups.len() { break }
+        let group = groups[i]
+        if group.contains(".") {
+            if !ipv4_allowed || i + 1 != groups.len()
+                || !valid_ipv4(group) {
+                return -1
+            }
+            total = total + 2
+        } else {
+            if group.is_empty() || group.len() > 4 { return -1 }
+            let j: u64 = 0
+            loop {
+                if j >= group.len() { break }
+                if hex_val(group.byte(j)) < 0 { return -1 }
+                j = j + 1
+            }
+            total = total + 1
+        }
+        i = i + 1
+    }
+    total
+}
+
+// An IPv6 literal without its brackets, by grammar rather
+// than by charset: at most one "::" compression, exactly
+// eight groups without it, at most seven explicit groups
+// with it (the compression stands for at least one zero
+// group). A charset check accepted "[127.0.0.1]",
+// "[::ffff:999.1.1.1]", and nine-group addresses as hosts
+// that every real URL parser then refused or read
+// differently. Zone ids ("[fe80::1%25eth0]") stay refused:
+// the "%" is not a hex digit.
+fn valid_ipv6(inner: str) -> bool {
+    if inner.is_empty() { return false }
+    let compression = (try inner.find("::")).ok()
+    if compression is .Some(idx) {
+        let right = inner[idx + 2..inner.len()]
+        if right.contains("::") { return false }
+        let left_groups = ipv6_side_groups(inner[0..idx], false)
+        let right_groups = ipv6_side_groups(right, true)
+        if left_groups < 0 || right_groups < 0 { return false }
+        return left_groups + right_groups <= 7
+    }
+    ipv6_side_groups(inner, true) == 8
+}
+
+// Split an authority into host and optional port and validate
+// both. Userinfo ("user@host") is refused outright: in a return
+// URL it only ever serves to disguise the real host, as in
+// "http://localhost@evil.example/". Bracketed IPv6 literals keep
+// their brackets in the returned host.
+fn authority_host(authority: str) -> str {
+    if authority.is_empty() || authority.contains("@") { return "" }
+    if authority.starts_with("[") {
+        let close = (try authority.find("]")).ok()
+        if close is .None { return "" }
+        let idx = match close { .Some(v) => v, .None => 0 }
+        let host = authority[0..idx + 1]
+        // Inside the brackets only an IPv6 literal may appear,
+        // validated by grammar (see `valid_ipv6`).
+        if !valid_ipv6(authority[1..idx]) { return "" }
+        let rest = authority[idx + 1..authority.len()]
+        if rest.is_empty() { return host }
+        if !rest.starts_with(":") || !valid_port(rest[1..rest.len()]) {
+            return ""
+        }
+        return host
+    }
+    let colon = (try authority.find(":")).ok()
+    let host = match colon {
+        .Some(idx) => authority[0..idx].clone(),
+        .None => authority.clone(),
+    }
+    if colon is .Some(idx) {
+        if !valid_port(authority[idx + 1..authority.len()]) { return "" }
+    }
+    if !valid_hostname(host) { return "" }
+    host
+}
+
+fn lower_ascii(text: str) -> str {
+    let buf = std.bytes.Bytes.new()
+    let i: u64 = 0
+    loop {
+        if i >= text.len() { break }
+        let b = text.byte(i)
+        buf.push_byte(if is_upper(b) { b + 32 } else { b })
+        i = i + 1
+    }
+    buf.to_str() ?? ""
+}
+
+// Return URLs must be https, except http on an exact loopback
+// host. The host is parsed, never prefix-matched: a prefix check
+// accepts "http://localhost.evil.example" and
+// "http://localhost@evil.example", both of which leave the
+// loopback. Backslashes are refused because some URL parsers
+// treat them as slashes and would read a different host than
+// the one validated here.
 fn url_error(url: str, what: str) -> str {
     if url.is_empty() { return "${what} is empty" }
     if url.len() > 2048 { return "${what} is too long" }
-    if has_control(url) || url.contains(" ") {
-        return "${what} contains space or control characters"
+    if has_control(url) || has_unicode_space(url)
+        || url.contains(" ") || url.contains("\\") {
+        return "${what} contains space, backslash, or control characters"
     }
     if url.contains("#") { return "${what} must not contain a fragment" }
     if url.starts_with("https://") {
-        if url.len() <= 8 { return "${what} has no host" }
+        let host = authority_host(url_authority(url[8..url.len()]))
+        if host.is_empty() { return "${what} has no valid host" }
         return ""
     }
-    if url.starts_with("http://localhost")
-        || url.starts_with("http://127.0.0.1")
-        || url.starts_with("http://[::1]") {
-        return ""
+    if url.starts_with("http://") {
+        let host = authority_host(url_authority(url[7..url.len()]))
+        let lowered = lower_ascii(host)
+        if lowered == "localhost" || host == "127.0.0.1"
+            || host == "[::1]" {
+            return ""
+        }
+        return "${what} must use https (http is allowed on loopback only)"
     }
     "${what} must use https (http is allowed on loopback only)"
+}
+
+// At most 50 entries, keys of 1-64 bytes, values of at most 500
+// bytes, no controls: total stored metadata is bounded near
+// 28 KiB however the caller built the map. A key padded with
+// whitespace (" order", "order ", " ") is refused, not trimmed:
+// it would alias the unpadded key at any provider or store that
+// trims, while fingerprinting as a different entry here, so two
+// spellings of one logical key could carry two values. Keys are
+// printable ASCII only for the same reason at the Unicode
+// layer: "cafe" with a precomposed e-acute (NFC) and with
+// e + combining acute (NFD) are two keys here and in the
+// fingerprint, but one key at any provider, JSON consumer, or
+// database collation that normalizes -- and fullwidth or
+// zero-width spellings alias or hide the same way. A metadata
+// key is an identifier, not prose; values keep full Unicode.
+// An internal space stays data ("order id").
+fn metadata_key_error(k: str) -> bool {
+    if k.is_empty() || k.len() > 64 || k != k.trim() { return true }
+    let i: u64 = 0
+    loop {
+        if i >= k.len() { break }
+        let b = k.byte(i)
+        if b < 32 || b > 126 { return true }
+        i = i + 1
+    }
+    false
 }
 
 fn metadata_error(metadata: Map<str, str>) -> str {
@@ -590,7 +1284,7 @@ fn metadata_error(metadata: Map<str, str>) -> str {
     let err = ""
     metadata.for_each({ k, v =>
         if err.is_empty() {
-            if k.is_empty() || k.len() > 64 || has_control(k) {
+            if metadata_key_error(k) {
                 err = "metadata key is invalid"
             } else if v.len() > 500 || has_control(v) {
                 err = "metadata value is invalid"
@@ -604,6 +1298,53 @@ fn clone_metadata(metadata: Map<str, str>) -> Map<str, str> {
     let out = Map.new<str, str>()
     metadata.for_each({ k, v => out.insert(k.clone(), v.clone()) })
     out
+}
+
+// A checkout session id from caller-supplied entropy:
+// "cs_" plus the hex of 16-64 bytes (at least the 128 bits
+// `CheckoutSession.new` asks for), so the id is unguessable
+// when the entropy is. Entropy must come from a cryptographic
+// random source -- never a timestamp, counter, order id, or a
+// hash of guessable fields, all of which produce a predictable
+// id in a well-formed shape. Degenerate entropy -- one
+// repeated byte, or any exact repetition of a pattern at
+// most half its length -- is refused (a broken or stubbed
+// random source), but no
+// shape check can prove entropy quality: prefer
+// `new_checkout_session_id`, which draws from the operating
+// system, and enforce uniqueness where sessions are stored.
+pub fn checkout_session_id_from_entropy(
+    entropy: Vec<u8>,
+) -> Result<str, str> {
+    if entropy.len() < 16 {
+        return .Err("session id entropy must be at least 16 bytes")
+    }
+    if entropy.len() > 64 {
+        return .Err("session id entropy is too long")
+    }
+    if is_degenerate_bytes(entropy) {
+        return .Err("session id entropy looks degenerate")
+    }
+    .Ok("cs_${hex_encode(entropy)}")
+}
+
+// A fresh unguessable checkout session id: 32 bytes (256 bits)
+// of operating-system randomness as "cs_<hex>". An OS error
+// propagates; there is no weaker fallback source. Uniqueness
+// is still the store's job (a unique constraint on the id):
+// randomness makes collision and guessing negligible, it does
+// not replace the constraint that proves it.
+pub fn new_checkout_session_id() -> str
+    needs { std.sys.Random } fails { std.os.Errno } {
+    loop {
+        let entropy = std.sys.Random.bytes(32)?
+        match checkout_session_id_from_entropy(entropy) {
+            .Ok(id) => return id,
+            // Degenerate draw from a broken source: redraw
+            // rather than mint a guessable id.
+            .Err(_) => continue,
+        }
+    }
 }
 
 pub struct CheckoutSession {
@@ -622,7 +1363,17 @@ pub struct CheckoutSession {
 }
 
 // Build an open session. The total is computed from the line
-// items, never trusted from the caller.
+// items, never trusted from the caller. Stored line items are
+// canonicalized (trimmed name, normalized currency) even when
+// hand-built, so the session never carries "usd" items under a
+// "USD" total. The session id is the caller's reference and is
+// only format-checked: use an unguessable, unique id (a provider
+// session id, or `new_checkout_session_id()`) and enforce
+// uniqueness where sessions are stored, or a predictable id
+// ("cs_1") lets another party fixate or guess the session.
+// Likewise `customer_ref` is a reference, not authentication:
+// bind the session to the authenticated customer in your own
+// layer before completing it.
 pub fn CheckoutSession.new(
     id: str,
     line_items: Vec<LineItem>,
@@ -634,16 +1385,32 @@ pub fn CheckoutSession.new(
     idempotency_key: str,
     metadata: Map<str, str>,
 ) -> Result<CheckoutSession, str> {
+    // Metadata bounds are checked before anything is cloned, so
+    // an oversized map costs a length check, not a copy of every
+    // entry on its way to being refused.
+    let meta_err = metadata_error(metadata)
+    if !meta_err.is_empty() { return .Err(meta_err) }
     let total = checkout_total(line_items)
     if total is .Err(m) { return .Err(m.clone()) }
     let amount_total = match total {
         .Ok(v) => v,
         .Err(_) => Money { minor: 0, currency: "USD" },
     }
+    let canonical_items = Vec.new<LineItem>()
+    for item in line_items {
+        canonical_items.push(LineItem {
+            name: trim_text(item.name),
+            quantity: item.quantity,
+            unit_amount: Money {
+                minor: item.unit_amount.minor,
+                currency: normalize_currency(item.unit_amount.currency),
+            },
+        })
+    }
     let session = CheckoutSession {
         id: id.clone(),
         status: .Open,
-        line_items: line_items.clone(),
+        line_items: canonical_items,
         amount_total: amount_total,
         customer_ref: customer_ref.clone(),
         success_url: success_url.clone(),
@@ -694,6 +1461,16 @@ pub fn CheckoutSession.validate(session: CheckoutSession) -> str {
         let err = ref_error(session.payment_ref, "payment reference")
         if !err.is_empty() { return err }
     }
+    // Status and payment reference move together: only a
+    // completed session carries one, and a completed session
+    // always does. A hand-built or mutated session that breaks
+    // this is not a session any transition may act on.
+    if session.status is .Complete && session.payment_ref.is_empty() {
+        return "completed checkout session needs a payment reference"
+    }
+    if !(session.status is .Complete) && !session.payment_ref.is_empty() {
+        return "only a completed checkout session carries a payment reference"
+    }
     metadata_error(session.metadata)
 }
 
@@ -705,8 +1482,13 @@ pub fn CheckoutSession.is_terminal(session: CheckoutSession) -> bool {
     !(session.status is .Open)
 }
 
+// True only for a valid open session at or past its expiry.
+// A hand-built or mutated session that fails validation is not
+// "expired", it is invalid, and `expire` would refuse it; this
+// predicate must not answer differently from the transition.
 pub fn CheckoutSession.is_expired_at(session: CheckoutSession, now: i64) -> bool {
     session.status is .Open && now >= session.expires_at
+        && session.validate().is_empty()
 }
 
 // Open -> Complete. A session at or past its expiry cannot be
@@ -717,6 +1499,19 @@ pub fn CheckoutSession.complete(
     now: i64,
     payment_ref: str,
 ) -> Result<(), str> {
+    // Fields are public for reading, so re-validate before acting:
+    // a mutated amount_total, expiry, or return URL must not
+    // complete just because the status still says open.
+    // Validation proves consistency, not authenticity: a session
+    // mutated consistently (items, total, and customer together)
+    // is indistinguishable from a freshly built one, so where
+    // tampering is a concern, store `checkout_fingerprint` at
+    // creation and compare it before completing.
+    let valid_err = session.validate()
+    if !valid_err.is_empty() { return .Err(valid_err) }
+    if now < session.created_at {
+        return .Err("checkout session cannot complete before it was created")
+    }
     if !(session.status is .Open) {
         return .Err("checkout session is ${session.status.name()}, not open")
     }
@@ -732,6 +1527,11 @@ pub fn CheckoutSession.complete(
 
 // Open -> Expired, only once the expiry time has been reached.
 pub fn CheckoutSession.expire(mut session: CheckoutSession, now: i64) -> Result<(), str> {
+    let valid_err = session.validate()
+    if !valid_err.is_empty() { return .Err(valid_err) }
+    if now < session.created_at {
+        return .Err("checkout session cannot expire before it was created")
+    }
     if !(session.status is .Open) {
         return .Err("checkout session is ${session.status.name()}, not open")
     }
@@ -743,7 +1543,14 @@ pub fn CheckoutSession.expire(mut session: CheckoutSession, now: i64) -> Result<
 }
 
 // Open -> Canceled. Terminal sessions keep their outcome.
+// This form takes no clock, so it cannot refuse a session that
+// has not been created yet or has already reached its expiry;
+// prefer `cancel_at` wherever the caller knows `now`, so a
+// past-expiry session is expired, not canceled, and a
+// future-dated session cannot be canceled before it exists.
 pub fn CheckoutSession.cancel(mut session: CheckoutSession) -> Result<(), str> {
+    let valid_err = session.validate()
+    if !valid_err.is_empty() { return .Err(valid_err) }
     if !(session.status is .Open) {
         return .Err("checkout session is ${session.status.name()}, not open")
     }
@@ -751,20 +1558,67 @@ pub fn CheckoutSession.cancel(mut session: CheckoutSession) -> Result<(), str> {
     .Ok(())
 }
 
-// Canonical text for fingerprinting a checkout request. Field
-// order is fixed and every value is length-prefixed, so two
-// different requests cannot collide by shifting field boundaries.
+// Open -> Canceled at `now`, with the same clock guards as
+// `complete` and `expire`: not before creation, and not at or
+// past expiry (expire it instead, so the recorded outcome
+// says why the session ended).
+pub fn CheckoutSession.cancel_at(
+    mut session: CheckoutSession,
+    now: i64,
+) -> Result<(), str> {
+    let valid_err = session.validate()
+    if !valid_err.is_empty() { return .Err(valid_err) }
+    if now < session.created_at {
+        return .Err("checkout session cannot cancel before it was created")
+    }
+    if !(session.status is .Open) {
+        return .Err("checkout session is ${session.status.name()}, not open")
+    }
+    if now >= session.expires_at {
+        return .Err("checkout session has expired")
+    }
+    session.status = .Canceled
+    .Ok(())
+}
+
+// Fingerprint of a checkout request for idempotency checks.
+// Every field that changes what the request means is included:
+// the session id, the computed total, the customer, both return
+// URLs, the expiry, every line item, and the metadata in sorted
+// key order. The same idempotency key presented with different
+// metadata, a different expiry, or a different session id is a
+// different request and must conflict, never replay the first
+// session. Line item names fingerprint in the canonical
+// trimmed form `CheckoutSession.new` stores, so a hand-built
+// or deserialized session with a padded name is the same
+// request, not a conflict. Status, payment reference, and
+// creation time are excluded: they change over the session's life or with the
+// clock, not with the request's meaning. Field order is fixed
+// and every value is length-prefixed, so two different requests
+// cannot collide by shifting field boundaries.
 pub fn checkout_fingerprint(session: CheckoutSession) -> str {
     let fields = Vec.new<str>()
-    fields.push("checkout")
+    fields.push("checkout-v2")
+    fields.push(session.id.clone())
     fields.push(session.amount_total.format())
     fields.push(session.customer_ref.clone())
     fields.push(session.success_url.clone())
     fields.push(session.cancel_url.clone())
+    fields.push("${session.expires_at}")
+    fields.push("line_items:${session.line_items.len()}")
     for item in session.line_items {
-        fields.push(item.name.clone())
+        fields.push(trim_text(item.name))
         fields.push("${item.quantity}")
         fields.push(item.unit_amount.format())
+    }
+    let keys = Vec.new<str>()
+    session.metadata.for_each({ k, _v => keys.push(k.clone()) })
+    keys.sort()
+    fields.push("metadata:${keys.len()}")
+    for key in keys {
+        fields.push(key.clone())
+        let value = session.metadata.lookup(key)
+        fields.push(match value { .Some(v) => v.clone(), .None => "" })
     }
     fingerprint_fields(fields)
 }
@@ -782,28 +1636,109 @@ pub fn is_valid_idempotency_key(key: str) -> bool {
     true
 }
 
-// SHA-256 over length-prefixed fields, as lowercase hex.
-pub fn fingerprint_fields(fields: Vec<str>) -> str {
-    let canonical = ""
+// SHA-256 over length-prefixed fields, as lowercase hex. The
+// canonical form is appended into a byte buffer, never built by
+// repeated string concatenation, so fingerprinting many fields
+// (a checkout with many line items) stays linear instead of
+// copying the growing prefix once per field. The bytes hashed
+// are exactly "<len>:<field>;" per field, as before.
+fn canonical_fields(fields: Vec<str>) -> Vec<u8> {
+    let canonical = std.bytes.Bytes.new()
     for field in fields {
-        canonical = "${canonical}${field.len()}:${field};"
+        canonical.push_str("${field.len()}:")
+        canonical.push_str(field)
+        canonical.push_str(";")
     }
-    sha256_hex(bytes_of(canonical))
+    canonical.into_vec()
+}
+
+pub fn fingerprint_fields(fields: Vec<str>) -> str {
+    sha256_hex(canonical_fields(fields))
+}
+
+// HMAC-SHA256 over the same length-prefixed canonical form, for
+// values keyed by a secret (lease tokens): a plain SHA-256 with
+// the secret as just another field is not a MAC construction and
+// must not be what stands between a guessed idempotency key and
+// a forged lease.
+fn hmac_fields(secret: str, fields: Vec<str>) -> str {
+    hex_encode(vec_of_32(std.crypto.hmac_sha256(
+        bytes_of(secret), canonical_fields(fields))))
 }
 
 pub fn fingerprint_text(text: str) -> str {
     sha256_hex(bytes_of(text))
 }
 
-// A stable key for one logical operation: the same scope and
-// fields always derive the same key, so a retry after a crash
-// reuses it instead of starting a second operation. Scope is a
-// short label such as "checkout" or "refund".
-pub fn derive_idempotency_key(scope: str, fields: Vec<str>) -> Result<str, str> {
+// Domain-separate a request fingerprint by endpoint or operation
+// scope before handing it to `IdempotencyStore.begin`. The store
+// is keyed by (principal, key) only -- it has no endpoint
+// dimension -- so the same client-supplied key presented to two
+// endpoints with the same raw fingerprint (for example
+// `fingerprint_text` of an identical body) replays the first
+// endpoint's result at the second. The built-in
+// `checkout_fingerprint` and `refund_fingerprint` already carry
+// distinct domain tags and conflict instead; for any other
+// request shape, pass `scoped_fingerprint("checkout", fp)` /
+// `scoped_fingerprint("refund", fp)` -- or claim through
+// `IdempotencyStore.begin_scoped`, which scopes for you.
+// Scope and principal are
+// case-sensitive labels: pick one canonical spelling (lowercase
+// by convention) per endpoint, or "Checkout" and "checkout"
+// namespace apart and a retry under the other spelling starts a
+// second operation.
+pub fn scoped_fingerprint(scope: str, fingerprint: str) -> Result<str, str> {
     if scope.is_empty() || scope.len() > 32 || !is_valid_ref(scope) {
         return .Err("scope must be 1-32 chars of [A-Za-z0-9._:-]")
     }
+    if fingerprint.is_empty() || fingerprint.len() > 255
+        || has_control(fingerprint) {
+        return .Err("fingerprint is invalid")
+    }
+    .Ok(fingerprint_fields([
+        "idempotency-scope-v1",
+        scope.clone(),
+        fingerprint.clone(),
+    ]))
+}
+
+// A stable key for one logical operation of one principal (a
+// tenant, account, or user reference): the same principal, scope,
+// and fields always derive the same key, so a retry after a
+// crash reuses it instead of starting a second operation, while
+// a different principal derives a different key for the same
+// fields and can never replay another principal's result. Scope
+// is a short label such as "checkout" or "refund". The principal
+// is an opaque reference id (1-255 chars of [A-Za-z0-9._:-]),
+// not an email address or other personal data.
+pub fn derive_idempotency_key(
+    principal: str,
+    scope: str,
+    fields: Vec<str>,
+) -> Result<str, str> {
+    let principal_err = ref_error(principal, "principal")
+    if !principal_err.is_empty() { return .Err(principal_err) }
+    if scope.is_empty() || scope.len() > 32 || !is_valid_ref(scope) {
+        return .Err("scope must be 1-32 chars of [A-Za-z0-9._:-]")
+    }
+    // At least one field must identify the operation. With none,
+    // every operation of this principal in this scope derives
+    // the same key, so a second, unrelated operation would
+    // replay or conflict with the first instead of running.
+    if fields.is_empty() {
+        return .Err("fields must identify the operation")
+    }
+    if fields.len() > MAX_IDEMPOTENCY_DERIVE_FIELDS {
+        return .Err("fields holds too many entries")
+    }
+    for field in fields {
+        if field.len() > MAX_IDEMPOTENCY_DERIVE_FIELD_BYTES {
+            return .Err("field is too long")
+        }
+    }
     let all = Vec.new<str>()
+    all.push("idempotency-key-v2")
+    all.push(principal.clone())
     all.push(scope.clone())
     for field in fields { all.push(field.clone()) }
     let digest = fingerprint_fields(all)
@@ -838,6 +1773,7 @@ pub fn IdempotencyDecision.name(decision: IdempotencyDecision) -> str {
 // store is authoritative for expiry; editing `lease_expires_at`
 // on this struct extends nothing.
 pub struct IdempotencyLease {
+    pub principal: str
     pub key: str
     pub fingerprint: str
     pub fencing_token: i64
@@ -846,6 +1782,7 @@ pub struct IdempotencyLease {
 }
 
 pub struct IdempotencyRecord {
+    pub principal: str
     pub key: str
     pub fingerprint: str
     pub result_ref: str
@@ -865,6 +1802,9 @@ pub struct IdempotencyStore {
     records: Map<str, IdempotencyRecord>
     secret: str
     next_fencing_token: i64
+    // Record cap; `new` sets DEFAULT_STORE_MAX_RECORDS and
+    // `new_with_cap` sizes it. Never 0 in a constructed store.
+    max_records: u64
 }
 
 // The secret (at least 32 bytes, from your secret manager, never
@@ -876,27 +1816,81 @@ pub struct IdempotencyStore {
 // `force_expire_claim` after the lease deadline. Completed
 // records still replay after a rotation.
 pub fn IdempotencyStore.new(secret: str) -> Result<IdempotencyStore, str> {
-    if secret.len() < 32 || secret.len() > 255 || has_control(secret) {
-        return .Err("idempotency store secret must be 32-255 bytes without control characters")
+    if secret.len() < 32 || secret.len() > 255 || has_control(secret)
+        || is_degenerate_secret_text(secret) {
+        return .Err("idempotency store secret must be 32-255 bytes without control characters and not a repeated pattern")
     }
     .Ok(IdempotencyStore {
         records: Map.new<str, IdempotencyRecord>(),
         secret: secret.clone(),
         next_fencing_token: 1,
+        max_records: DEFAULT_STORE_MAX_RECORDS,
     })
+}
+
+// `new` with an explicit cap on recorded claims, sized to
+// the retention window instead of the
+// DEFAULT_STORE_MAX_RECORDS default. At the
+// cap, `begin` for a genuinely new (principal, key) fails
+// closed with an error; answers about a recorded key
+// (Replay, InProgress, Conflict) and reclaiming a completed
+// record past retention are unaffected, and nothing is ever
+// evicted to make room: evicting an in-progress claim would
+// reopen a duplicate operation, and evicting a completed one
+// would lose its replay. Size the cap for the retention
+// window, prune completed records, and alarm on the error --
+// a store wedged at its cap by in-progress claims that never
+// complete needs `force_expire_claim`, by design. A cap of 0
+// is refused here rather than silently meaning unbounded:
+// there is no unbounded constructor, so a caller who truly
+// bounds growth elsewhere must still name a finite cap.
+pub fn IdempotencyStore.new_with_cap(
+    secret: str,
+    max_records: u64,
+) -> Result<IdempotencyStore, str> {
+    if max_records == 0 {
+        return .Err("idempotency store record cap must be positive")
+    }
+    let store = match IdempotencyStore.new(secret) {
+        .Ok(v) => v,
+        .Err(m) => return .Err(m.clone()),
+    }
+    store.max_records = max_records
+    .Ok(store)
 }
 
 pub fn IdempotencyStore.len(store: IdempotencyStore) -> u64 {
     store.records.len()
 }
 
+// The record cap this store was constructed with.
+pub fn IdempotencyStore.max_records(store: IdempotencyStore) -> u64 {
+    store.max_records
+}
+
+// Records are keyed by (principal, key): the same key under two
+// principals is two independent claims, so one tenant can never
+// replay, block, or complete another tenant's operation. The map
+// key is a length-prefixed fingerprint of the pair, so principal
+// and key boundaries cannot be shifted to alias another pair.
+fn idempotency_record_key(principal: str, key: str) -> str {
+    fingerprint_fields(["idempotency-record-v2", principal.clone(), key.clone()])
+}
+
 // The returned record never exposes the lease token or its hash
 // through a public field.
 pub fn IdempotencyStore.lookup(
     store: IdempotencyStore,
+    principal: str,
     key: str,
 ) -> Option<IdempotencyRecord> {
-    match store.records.lookup(key) {
+    // Shape first: records only exist under a valid principal
+    // and key, and hashing an unbounded hand-supplied pair to
+    // learn that is work the caller can make arbitrarily large.
+    if !is_valid_ref(principal) || !is_valid_idempotency_key(key) {
+        return .None
+    }
+    match store.records.lookup(idempotency_record_key(principal, key)) {
         .Some(record) => .Some(record.clone()),
         .None => .None,
     }
@@ -904,21 +1898,35 @@ pub fn IdempotencyStore.lookup(
 
 fn lease_token_for(
     secret: str,
+    principal: str,
     key: str,
     fingerprint: str,
     fencing_token: i64,
 ) -> str {
-    fingerprint_fields([
-        "idempotency-lease-v1",
-        secret.clone(),
+    hmac_fields(secret, [
+        "idempotency-lease-v3",
+        principal.clone(),
         key.clone(),
         fingerprint.clone(),
         "${fencing_token}",
     ])
 }
 
-fn lease_token_hash(token: str) -> str {
-    fingerprint_fields(["idempotency-lease-hash-v1", token.clone()])
+// The shape of every token and hash this package mints:
+// SHA-256 as 64 lowercase hex chars.
+fn is_hex_token(text: str) -> bool {
+    if text.len() != 64 { return false }
+    let i: u64 = 0
+    loop {
+        if i >= text.len() { break }
+        if hex_val(text.byte(i)) < 0 { return false }
+        i = i + 1
+    }
+    true
+}
+
+fn lease_token_hash(secret: str, token: str) -> str {
+    hmac_fields(secret, ["idempotency-lease-hash-v2", token.clone()])
 }
 
 fn ttl_error(now: i64, ttl_seconds: i64) -> str {
@@ -934,33 +1942,56 @@ fn ttl_error(now: i64, ttl_seconds: i64) -> str {
 // for the record: same key, fingerprint, fencing generation, and
 // token. Every field is compared before answering, and the
 // fingerprint and token hash are compared in constant time.
-fn lease_owns(record: IdempotencyRecord, lease: IdempotencyLease) -> bool {
+fn lease_owns(secret: str, record: IdempotencyRecord, lease: IdempotencyLease) -> bool {
+    let principal_ok = record.principal == lease.principal
     let key_ok = record.key == lease.key
     let fingerprint_ok = constant_time_eq_str(record.fingerprint, lease.fingerprint)
     let generation_ok = record.fencing_token == lease.fencing_token
     let token_ok = constant_time_eq_str(
         record.lease_token_hash,
-        lease_token_hash(lease.token),
+        lease_token_hash(secret, lease.token),
     )
-    key_ok && fingerprint_ok && generation_ok && token_ok
+    principal_ok && key_ok && fingerprint_ok && generation_ok && token_ok
+}
+
+// A lease this store granted always has this shape: a valid
+// principal and key, a bounded fingerprint, and a 64-char hex
+// token. `complete`/`renew`/`release` check it before hashing
+// anything, so a hand-built lease with megabyte fields is
+// refused for the cost of the length checks instead of being
+// hashed into a record key and a token hash on every call.
+fn lease_shape_ok(lease: IdempotencyLease) -> bool {
+    is_valid_ref(lease.principal)
+        && is_valid_idempotency_key(lease.key)
+        && !lease.fingerprint.is_empty()
+        && lease.fingerprint.len() <= 255
+        && !has_control(lease.fingerprint)
+        && is_hex_token(lease.token)
 }
 
 fn claimed_record(
     store: IdempotencyStore,
     lease: IdempotencyLease,
 ) -> Result<IdempotencyRecord, str> {
-    let existing = store.records.lookup(lease.key)
+    if !lease_shape_ok(lease) {
+        return .Err("idempotency lease does not own this claim")
+    }
+    let existing = store.records.lookup(
+        idempotency_record_key(lease.principal, lease.key),
+    )
     let record = match existing {
         .Some(v) => v.clone(),
         .None => return .Err("idempotency key is not claimed"),
     }
-    if !lease_owns(record, lease) {
+    if !lease_owns(store.secret, record, lease) {
         return .Err("idempotency lease does not own this claim")
     }
     .Ok(record)
 }
 
-// Claim a key for a request fingerprint. Outcomes:
+// Claim a key for a request fingerprint, namespaced by
+// principal: the same key under another principal is an
+// independent claim. Outcomes:
 // - Started(lease): this caller owns the operation and must
 //   complete, renew, or release through that lease before its
 //   deadline.
@@ -977,11 +2008,14 @@ fn claimed_record(
 // as absent and claimed afresh, under a higher fencing token.
 pub fn IdempotencyStore.begin(
     mut store: IdempotencyStore,
+    principal: str,
     key: str,
     fingerprint: str,
     now: i64,
     ttl_seconds: i64,
 ) -> Result<IdempotencyDecision, str> {
+    let principal_err = ref_error(principal, "principal")
+    if !principal_err.is_empty() { return .Err(principal_err) }
     if !is_valid_idempotency_key(key) {
         return .Err("idempotency key must be 8-255 chars of [A-Za-z0-9._:-]")
     }
@@ -991,7 +2025,8 @@ pub fn IdempotencyStore.begin(
     }
     let err = ttl_error(now, ttl_seconds)
     if !err.is_empty() { return .Err(err) }
-    let existing = store.records.lookup(key)
+    let record_key = idempotency_record_key(principal, key)
+    let existing = store.records.lookup(record_key)
     if existing is .Some(record) {
         let reusable = record.completed && now >= record.expires_at
         if !reusable {
@@ -1004,14 +2039,25 @@ pub fn IdempotencyStore.begin(
             return .Ok(.InProgress)
         }
     }
+    // The cap refuses only growth: a recorded key was
+    // answered above, and reclaiming a completed record past
+    // retention replaces it in place. A refused claim consumes
+    // no fencing token and records nothing.
+    if existing is .None && store.max_records > 0
+        && store.records.len() >= store.max_records {
+        return .Err("idempotency store is at its record cap")
+    }
     if store.next_fencing_token >= I64_MAX {
         return .Err("idempotency fencing token space is exhausted")
     }
     let fencing_token = store.next_fencing_token
     store.next_fencing_token = fencing_token + 1
-    let token = lease_token_for(store.secret, key, fingerprint, fencing_token)
+    let token = lease_token_for(
+        store.secret, principal, key, fingerprint, fencing_token,
+    )
     let lease_expires_at = now + ttl_seconds
-    store.records.insert(key.clone(), IdempotencyRecord {
+    store.records.insert(record_key, IdempotencyRecord {
+        principal: principal.clone(),
         key: key.clone(),
         fingerprint: fingerprint.clone(),
         result_ref: "",
@@ -1020,9 +2066,10 @@ pub fn IdempotencyStore.begin(
         expires_at: 0,
         lease_expires_at: lease_expires_at,
         fencing_token: fencing_token,
-        lease_token_hash: lease_token_hash(token),
+        lease_token_hash: lease_token_hash(store.secret, token),
     })
     .Ok(.Started(IdempotencyLease {
+        principal: principal.clone(),
         key: key.clone(),
         fingerprint: fingerprint.clone(),
         fencing_token: fencing_token,
@@ -1031,10 +2078,44 @@ pub fn IdempotencyStore.begin(
     }))
 }
 
+// `begin` with the fingerprint domain-separated by scope, in
+// one call, so adopting scoped fingerprints cannot be forgotten
+// at one endpoint: `begin_scoped(store, principal, key,
+// "checkout", raw_fp, now, ttl)` claims under
+// `scoped_fingerprint("checkout", raw_fp)`, and the same key
+// and raw fingerprint under "refund" conflicts instead of
+// replaying the checkout result. The lease carries the scoped
+// fingerprint; `complete`/`renew`/`release` take the lease as
+// usual. Pick one path per endpoint: mixing `begin` with a
+// manually scoped fingerprint and `begin_scoped` with the raw
+// one for the same scope agrees, but `begin_scoped` over an
+// already domain-tagged `checkout_fingerprint` double-scopes
+// and will conflict (never replay) against a plain `begin` of
+// that fingerprint. Scope spelling is case-sensitive; use one
+// lowercase label per endpoint.
+pub fn IdempotencyStore.begin_scoped(
+    mut store: IdempotencyStore,
+    principal: str,
+    key: str,
+    scope: str,
+    fingerprint: str,
+    now: i64,
+    ttl_seconds: i64,
+) -> Result<IdempotencyDecision, str> {
+    let scoped = scoped_fingerprint(scope, fingerprint)
+    if scoped is .Err(m) { return .Err(m.clone()) }
+    let fp = match scoped { .Ok(v) => v, .Err(_) => "" }
+    store.begin(principal, key, fp, now, ttl_seconds)
+}
+
 // Record the finished operation's result reference under its key.
 // Only the lease holder may complete, only before the lease
 // deadline, and the completed record then replays for
-// `retention_ttl_seconds`. Repeating the same completion with
+// `retention_ttl_seconds`. Retention is the replay horizon and
+// is the caller's policy, with no floor enforced here: a
+// retention of one second deliberately reopens the key one
+// second later (pruned or not), so set it at least as long as
+// the provider's retry window for the operation. Repeating the same completion with
 // the same lease and result inside retention is harmless; a
 // different result, a foreign or stale lease, or completion
 // after the lease deadline is refused and records nothing.
@@ -1053,6 +2134,9 @@ pub fn IdempotencyStore.complete(
         .Ok(v) => v,
         .Err(m) => return .Err(m.clone()),
     }
+    if now < record.created_at {
+        return .Err("now is before the idempotency claim was created")
+    }
     if record.completed {
         if now >= record.expires_at {
             return .Err("idempotency record retention has expired")
@@ -1066,7 +2150,9 @@ pub fn IdempotencyStore.complete(
     record.result_ref = result_ref.clone()
     record.completed = true
     record.expires_at = now + retention_ttl_seconds
-    store.records.insert(record.key.clone(), record)
+    store.records.insert(
+        idempotency_record_key(record.principal, record.key), record,
+    )
     .Ok(())
 }
 
@@ -1086,6 +2172,9 @@ pub fn IdempotencyStore.renew(
         .Ok(v) => v,
         .Err(m) => return .Err(m.clone()),
     }
+    if now < record.created_at {
+        return .Err("now is before the idempotency claim was created")
+    }
     if record.completed {
         return .Err("idempotency claim is already completed")
     }
@@ -1094,9 +2183,13 @@ pub fn IdempotencyStore.renew(
     }
     if now + ttl_seconds > record.lease_expires_at {
         record.lease_expires_at = now + ttl_seconds
-        store.records.insert(record.key.clone(), record.clone())
+        store.records.insert(
+            idempotency_record_key(record.principal, record.key),
+            record.clone(),
+        )
     }
     .Ok(IdempotencyLease {
+        principal: lease.principal.clone(),
         key: lease.key.clone(),
         fingerprint: lease.fingerprint.clone(),
         fencing_token: lease.fencing_token,
@@ -1119,13 +2212,18 @@ pub fn IdempotencyStore.release(
         .Ok(v) => v,
         .Err(m) => return .Err(m.clone()),
     }
+    if now < record.created_at {
+        return .Err("now is before the idempotency claim was created")
+    }
     if record.completed {
         return .Err("idempotency claim is already completed")
     }
     if now >= record.lease_expires_at {
         return .Err("idempotency lease has expired")
     }
-    store.records.remove(record.key)
+    store.records.remove(
+        idempotency_record_key(record.principal, record.key),
+    )
     .Ok(())
 }
 
@@ -1142,14 +2240,18 @@ pub fn IdempotencyStore.release(
 // provider.
 pub fn IdempotencyStore.force_expire_claim(
     mut store: IdempotencyStore,
+    principal: str,
     key: str,
     now: i64,
 ) -> Result<bool, str> {
+    let principal_err = ref_error(principal, "principal")
+    if !principal_err.is_empty() { return .Err(principal_err) }
     if !is_valid_idempotency_key(key) {
         return .Err("idempotency key must be 8-255 chars of [A-Za-z0-9._:-]")
     }
     if now < 0 { return .Err("now must not be negative") }
-    let existing = store.records.lookup(key)
+    let record_key = idempotency_record_key(principal, key)
+    let existing = store.records.lookup(record_key)
     if existing is .None { return .Ok(false) }
     let record = match existing {
         .Some(v) => v.clone(),
@@ -1159,7 +2261,7 @@ pub fn IdempotencyStore.force_expire_claim(
     if now < record.lease_expires_at {
         return .Err("idempotency lease has not expired")
     }
-    store.records.remove(key)
+    store.records.remove(record_key)
     .Ok(true)
 }
 
@@ -1214,6 +2316,13 @@ pub fn parse_webhook_header(header: str) -> Result<WebhookSignature, str> {
             if value.is_empty() || value.len() > 19 {
                 return .Err("webhook timestamp is invalid")
             }
+            // Canonical decimal only: "t=00123" is refused rather
+            // than silently re-canonicalized to 123, which would
+            // compute the MAC over a different string than the
+            // sender signed (or vice versa).
+            if value.len() > 1 && value.byte(0) == 48 {
+                return .Err("webhook timestamp is invalid")
+            }
             let i: u64 = 0
             loop {
                 if i >= value.len() { break }
@@ -1259,6 +2368,9 @@ fn secret_error(secret: Vec<u8>) -> str {
     if secret.len() > 1024 {
         return "webhook secret is too long"
     }
+    if is_degenerate_secret_bytes(secret) {
+        return "webhook secret looks degenerate"
+    }
     ""
 }
 
@@ -1277,11 +2389,65 @@ pub fn sign_webhook_bytes(
     timestamp: i64,
     payload: Vec<u8>,
 ) -> Result<str, str> {
-    let err = secret_error(secret)
-    if !err.is_empty() { return .Err(err) }
+    sign_webhook_with_secrets_bytes([secret.clone()], timestamp, payload)
+}
+
+// Sign with several secrets at once, for rotation overlap: the
+// header carries one `v1` per secret, so receivers still on
+// the previous secret and receivers already on the new one
+// both verify the same delivery. Between 1 and
+// MAX_WEBHOOK_SECRETS secrets; a duplicated secret is refused
+// (rotating to the same secret is no rotation, and a duplicate
+// `v1` would mask that the new secret was never configured).
+// Secret errors stay distinct here: a sender knows its own
+// secrets. Drop the old secret from the list once every
+// receiver has rolled; until then a delivery signed only with
+// the old secret still verifies at a dual-secret receiver.
+pub fn sign_webhook_with_secrets(
+    secrets: Vec<str>,
+    timestamp: i64,
+    payload: str,
+) -> Result<str, str> {
+    let byte_secrets = Vec.new<Vec<u8>>()
+    for secret in secrets { byte_secrets.push(bytes_of(secret)) }
+    sign_webhook_with_secrets_bytes(byte_secrets, timestamp, bytes_of(payload))
+}
+
+pub fn sign_webhook_with_secrets_bytes(
+    secrets: Vec<Vec<u8>>,
+    timestamp: i64,
+    payload: Vec<u8>,
+) -> Result<str, str> {
+    if secrets.is_empty() || secrets.len() > MAX_WEBHOOK_SECRETS {
+        return .Err("webhook secrets must hold 1-4 entries")
+    }
+    for secret in secrets {
+        let err = secret_error(secret)
+        if !err.is_empty() { return .Err(err) }
+    }
+    let i: u64 = 0
+    loop {
+        if i >= secrets.len() { break }
+        let j = i + 1
+        loop {
+            if j >= secrets.len() { break }
+            if constant_time_eq(secrets[i], secrets[j]) {
+                return .Err("webhook secrets must not repeat")
+            }
+            j = j + 1
+        }
+        i = i + 1
+    }
     if timestamp < 0 { return .Err("timestamp must not be negative") }
-    let mac = webhook_mac(secret, timestamp, payload)
-    .Ok("t=${timestamp},v1=${hex_encode(mac)}")
+    if payload.len() > MAX_WEBHOOK_PAYLOAD_BYTES {
+        return .Err("webhook payload is too large")
+    }
+    let header = "t=${timestamp}"
+    for secret in secrets {
+        let mac = webhook_mac(secret, timestamp, payload)
+        header = "${header},v1=${hex_encode(mac)}"
+    }
+    .Ok(header)
 }
 
 // Verify a webhook delivery and return its signed timestamp.
@@ -1289,6 +2455,20 @@ pub fn sign_webhook_bytes(
 // exact bytes received, before any JSON parsing or re-encoding.
 // Comparison is constant-time, and the timestamp must sit inside
 // the replay window: |now - timestamp| <= tolerance_seconds.
+//
+// The payload size cap is enforced before any HMAC work, so an
+// oversized delivery is refused for the cost of a length check.
+// The MAC is verified before the replay window, and a stale
+// timestamp and a bad signature return the same generic error,
+// so the response is not an oracle for which check failed.
+// A misconfigured secret (too short or too long) is generic
+// too, and the MAC work still runs: the secret's length is a
+// property of the receiver's secret, and an unauthenticated
+// sender must not learn from the error text or the timing
+// that the endpoint's secret is short enough to brute-force.
+// (`sign_webhook` keeps the distinct secret error: a sender
+// already knows its own secret. Tolerance, clock, and payload
+// size errors stay distinct for the same reason.)
 pub fn verify_webhook(
     secret: str,
     header: str,
@@ -1306,11 +2486,78 @@ pub fn verify_webhook_bytes(
     now: i64,
     tolerance_seconds: i64,
 ) -> Result<i64, str> {
-    let err = secret_error(secret)
-    if !err.is_empty() { return .Err(err) }
+    verify_webhook_with_secrets_bytes(
+        [secret.clone()], header, payload, now, tolerance_seconds,
+    )
+}
+
+// Verify against several secrets at once, for rotation
+// overlap: a delivery signed with any one of them (the header
+// may carry one `v1` or several) verifies, so the receiver
+// can accept the previous and the new secret during the roll
+// and drop the previous one when it ends. Trying secrets one
+// by one with `verify_webhook` instead would short-circuit on
+// the first match and answer differently per secret; here one
+// HMAC is computed per secret and every presented signature is
+// compared against every one, matched or not, so the work
+// does not reveal which secret (if any) matched. The list is
+// capped at MAX_WEBHOOK_SECRETS so verification cost stays
+// bounded however the endpoint is configured: an empty or
+// over-cap list, or any misconfigured secret in it, fails
+// with the same generic error as a bad signature -- a short
+// previous secret must not silently keep verifying, and its
+// presence must not become an oracle either. A duplicated
+// secret is tolerated (receiver configuration duplication
+// should not outage verification; it just wastes a slot).
+pub fn verify_webhook_with_secrets(
+    secrets: Vec<str>,
+    header: str,
+    payload: str,
+    now: i64,
+    tolerance_seconds: i64,
+) -> Result<i64, str> {
+    let byte_secrets = Vec.new<Vec<u8>>()
+    for secret in secrets { byte_secrets.push(bytes_of(secret)) }
+    verify_webhook_with_secrets_bytes(
+        byte_secrets, header, bytes_of(payload), now, tolerance_seconds,
+    )
+}
+
+pub fn verify_webhook_with_secrets_bytes(
+    secrets: Vec<Vec<u8>>,
+    header: str,
+    payload: Vec<u8>,
+    now: i64,
+    tolerance_seconds: i64,
+) -> Result<i64, str> {
+    // Not an early return: see the generic-error note above.
+    // The MAC work is bounded at MAX_WEBHOOK_SECRETS HMACs even
+    // for an over-cap list, and an empty list still runs one.
+    // The shape scan is bounded the same way: past the cap the
+    // list is already refused, so scanning the rest of a
+    // misconfigured list only adds unbounded work per delivery.
+    let secrets_ok = !secrets.is_empty()
+        && secrets.len() <= MAX_WEBHOOK_SECRETS
+    let scan_count = if secrets.len() > MAX_WEBHOOK_SECRETS {
+        MAX_WEBHOOK_SECRETS
+    } else {
+        secrets.len()
+    }
+    let scan_i: u64 = 0
+    loop {
+        if scan_i >= scan_count { break }
+        if !secret_error(secrets[scan_i]).is_empty() {
+            secrets_ok = false
+        }
+        scan_i = scan_i + 1
+    }
+    if now < 0 { return .Err("now must not be negative") }
     if tolerance_seconds < 0
         || tolerance_seconds > MAX_WEBHOOK_TOLERANCE_SECONDS {
         return .Err("tolerance_seconds must be between 0 and 3600")
+    }
+    if payload.len() > MAX_WEBHOOK_PAYLOAD_BYTES {
+        return .Err("webhook payload is too large")
     }
     let parsed = parse_webhook_header(header)
     if parsed is .Err(m) { return .Err(m.clone()) }
@@ -1318,30 +2565,65 @@ pub fn verify_webhook_bytes(
         .Ok(v) => v,
         .Err(_) => WebhookSignature { timestamp: 0, signatures: [] },
     }
+    let presented = Vec.new<Vec<u8>>()
+    for candidate in signature.signatures {
+        let decoded = hex_decode(candidate)
+        let bytes = match decoded {
+            .Ok(v) => v,
+            .Err(_) => Vec.new<u8>(),
+        }
+        presented.push(move bytes)
+    }
+    let matched = false
+    let mac_count = if secrets.is_empty() {
+        1
+    } else if secrets.len() > MAX_WEBHOOK_SECRETS {
+        MAX_WEBHOOK_SECRETS
+    } else {
+        secrets.len()
+    }
+    let i: u64 = 0
+    loop {
+        if i >= mac_count { break }
+        // An over-long secret still runs MAC work (no oracle),
+        // but bounded: HMAC over a misconfigured megabyte
+        // secret on every unauthenticated delivery is CPU the
+        // sender controls. `secrets_ok` is already false for
+        // it, so truncating the MAC input to the cap can never
+        // make a delivery verify.
+        let secret = if secrets.is_empty() {
+            Vec.new<u8>()
+        } else if secrets[i].len() > 1024 {
+            let bounded = Vec.new<u8>()
+            let j: u64 = 0
+            loop {
+                if j >= 1024 { break }
+                bounded.push(secrets[i][j])
+                j = j + 1
+            }
+            bounded
+        } else {
+            secrets[i].clone()
+        }
+        let expected = webhook_mac(secret, signature.timestamp, payload)
+        for candidate in presented {
+            // Compare every candidate, including malformed
+            // ones, so the work done does not reveal which
+            // value was close.
+            if constant_time_eq(expected, candidate)
+                && candidate.len() == 32 {
+                matched = true
+            }
+        }
+        i = i + 1
+    }
     let drift = if now >= signature.timestamp {
         now - signature.timestamp
     } else {
         signature.timestamp - now
     }
-    if drift > tolerance_seconds {
-        return .Err("webhook timestamp is outside the replay window")
-    }
-    let expected = webhook_mac(secret, signature.timestamp, payload)
-    let matched = false
-    for candidate in signature.signatures {
-        let decoded = hex_decode(candidate)
-        let presented = match decoded {
-            .Ok(v) => v,
-            .Err(_) => Vec.new<u8>(),
-        }
-        // Compare every candidate, including malformed ones, so
-        // the work done does not reveal which value was close.
-        if constant_time_eq(expected, presented) && presented.len() == 32 {
-            matched = true
-        }
-    }
-    if !matched {
-        return .Err("webhook signature does not match")
+    if !secrets_ok || !matched || drift > tolerance_seconds {
+        return .Err("webhook verification failed")
     }
     .Ok(signature.timestamp)
 }
@@ -1374,11 +2656,15 @@ pub fn WebhookEvent.validate(event: WebhookEvent) -> str {
     let id_err = ref_error(event.id, "event id")
     if !id_err.is_empty() { return id_err }
     if event.event_type.is_empty() || event.event_type.len() > 128
-        || has_control(event.event_type) || event.event_type.contains(" ") {
+        || has_control(event.event_type) || event.event_type.contains(" ")
+        || has_unicode_space(event.event_type)
+        || has_joiner(event.event_type) {
         return "event type is invalid"
     }
-    if event.created_at < 0 { return "event created_at must not be negative" }
-    if event.payload.len() > 1048576 { return "event payload is too large" }
+    if event.created_at <= 0 { return "event created_at must be positive" }
+    if event.payload.len() > MAX_WEBHOOK_PAYLOAD_BYTES {
+        return "event payload is too large"
+    }
     ""
 }
 
@@ -1395,15 +2681,346 @@ fn json_top_keys(json: str) -> Vec<str> {
     keys
 }
 
+// ---------- duplicate-key scan (strict envelope) ----------
+//
+// `parse_webhook_event` refuses a repeated top-level key, but
+// a duplicate nested inside `data` (or an object inside an
+// array) was accepted: two JSON consumers reading that payload
+// can then disagree about the amount -- first-key-wins here,
+// last-key-wins there -- on a delivery whose signature
+// verified. The scan below walks the whole document and
+// refuses any object, at any depth, that repeats a key.
+// Keys are compared decoded, so "amount" and "\u0061mount"
+// (or a raw UTF-8 spelling against its \u escape) are the
+// same key. Spellings that decode to different code points
+// (NFC against NFD) are different keys here as in JSON
+// itself; a consumer that normalizes keys is still the
+// caller's to avoid. The scan is fail-closed: malformed
+// JSON, a lone surrogate escape, trailing data, input over
+// the webhook payload cap, or nesting past
+// MAX_WEBHOOK_JSON_DEPTH is an error, never a partial pass.
+// Work is bounded by the input cap; each object's keys are
+// sorted before the duplicate check, so one huge object
+// costs a sort, not a quadratic comparison.
+
+fn json_byte(s: str, pos: u64) -> i64 {
+    if pos >= s.len() { -1 } else { s.byte(pos).to_i64() }
+}
+
+fn json_skip_ws(s: str, pos: u64) -> u64 {
+    let i = pos
+    loop {
+        let b = json_byte(s, i)
+        if b == 32 || b == 9 || b == 10 || b == 13 {
+            i = i + 1
+        } else {
+            break
+        }
+    }
+    i
+}
+
+// The four hex digits at `pos` as a value, or -1.
+fn json_hex4(s: str, pos: u64) -> i64 {
+    let value: i64 = 0
+    let i: u64 = 0
+    loop {
+        if i >= 4 { break }
+        if pos + i >= s.len() { return -1 }
+        let digit = hex_val(s.byte(pos + i))
+        if digit < 0 { return -1 }
+        value = value * 16 + digit
+        i = i + 1
+    }
+    value
+}
+
+// Validate the string starting at the quote at `pos` and
+// return the position just past its closing quote. Raw
+// control characters, unknown escapes, and lone surrogate
+// escapes are malformed here even if a lenient parser would
+// accept them: a key that cannot be decoded exactly cannot
+// be compared exactly.
+fn json_scan_string(s: str, pos: u64) -> Result<u64, str> {
+    let i = pos + 1
+    loop {
+        if i >= s.len() { return .Err("json string is unterminated") }
+        let b = s.byte(i)
+        if b == 34 { return .Ok(i + 1) }
+        if b < 32 { return .Err("json string holds a control character") }
+        if b != 92 {
+            i = i + 1
+            continue
+        }
+        if i + 1 >= s.len() { return .Err("json string is unterminated") }
+        let esc = s.byte(i + 1)
+        if esc == 34 || esc == 92 || esc == 47 || esc == 98
+            || esc == 102 || esc == 110 || esc == 114 || esc == 116 {
+            i = i + 2
+            continue
+        }
+        if esc != 117 { return .Err("json string holds a bad escape") }
+        let cp = json_hex4(s, i + 2)
+        if cp < 0 { return .Err("json string holds a bad escape") }
+        i = i + 6
+        if cp >= 55296 && cp <= 56319 {
+            // High surrogate: only a following low-surrogate
+            // escape completes the character.
+            if json_byte(s, i) != 92 || json_byte(s, i + 1) != 117 {
+                return .Err("json string holds a lone surrogate")
+            }
+            let lo = json_hex4(s, i + 2)
+            if lo < 56320 || lo > 57343 {
+                return .Err("json string holds a lone surrogate")
+            }
+            i = i + 6
+        } else if cp >= 56320 && cp <= 57343 {
+            return .Err("json string holds a lone surrogate")
+        }
+    }
+}
+
+fn json_push_utf8(mut buf: std.bytes.Bytes, cp: i64) {
+    if cp < 128 {
+        buf.push_byte(cp.to_u8())
+    } else if cp < 2048 {
+        buf.push_byte((192 + cp / 64).to_u8())
+        buf.push_byte((128 + cp % 64).to_u8())
+    } else if cp < 65536 {
+        buf.push_byte((224 + cp / 4096).to_u8())
+        buf.push_byte((128 + (cp / 64) % 64).to_u8())
+        buf.push_byte((128 + cp % 64).to_u8())
+    } else {
+        buf.push_byte((240 + cp / 262144).to_u8())
+        buf.push_byte((128 + (cp / 4096) % 64).to_u8())
+        buf.push_byte((128 + (cp / 64) % 64).to_u8())
+        buf.push_byte((128 + cp % 64).to_u8())
+    }
+}
+
+// Decode a string `json_scan_string` already validated, from
+// its opening quote at `start` to just past its closing
+// quote at `end`, so keys compare by value, not spelling.
+fn json_decode_key(s: str, start: u64, end: u64) -> str {
+    let buf = std.bytes.Bytes.new()
+    let i = start + 1
+    loop {
+        if i + 1 >= end { break }
+        let b = s.byte(i)
+        if b != 92 {
+            buf.push_byte(b)
+            i = i + 1
+            continue
+        }
+        let esc = s.byte(i + 1)
+        if esc == 98 {
+            buf.push_byte(8)
+            i = i + 2
+        } else if esc == 102 {
+            buf.push_byte(12)
+            i = i + 2
+        } else if esc == 110 {
+            buf.push_byte(10)
+            i = i + 2
+        } else if esc == 114 {
+            buf.push_byte(13)
+            i = i + 2
+        } else if esc == 116 {
+            buf.push_byte(9)
+            i = i + 2
+        } else if esc == 117 {
+            let cp = json_hex4(s, i + 2)
+            i = i + 6
+            if cp >= 55296 && cp <= 56319 {
+                let lo = json_hex4(s, i + 2)
+                cp = 65536 + (cp - 55296) * 1024 + (lo - 56320)
+                i = i + 6
+            }
+            json_push_utf8(mut buf, cp)
+        } else {
+            // \" \\ \/ decode to the escaped byte itself.
+            buf.push_byte(esc)
+            i = i + 2
+        }
+    }
+    buf.to_str() ?? ""
+}
+
+fn json_scan_literal(s: str, pos: u64, word: str) -> Result<u64, str> {
+    let i: u64 = 0
+    loop {
+        if i >= word.len() { break }
+        if json_byte(s, pos + i) != word.byte(i).to_i64() {
+            return .Err("json value is malformed")
+        }
+        i = i + 1
+    }
+    .Ok(pos + word.len())
+}
+
+// JSON number grammar exactly: no leading zeros, no bare
+// fraction or exponent, no leading plus.
+fn json_scan_number(s: str, pos: u64) -> Result<u64, str> {
+    let i = pos
+    if json_byte(s, i) == 45 { i = i + 1 }
+    let first = json_byte(s, i)
+    if first == 48 {
+        i = i + 1
+    } else if first >= 49 && first <= 57 {
+        loop {
+            let b = json_byte(s, i)
+            if b < 48 || b > 57 { break }
+            i = i + 1
+        }
+    } else {
+        return .Err("json number is malformed")
+    }
+    if json_byte(s, i) == 46 {
+        i = i + 1
+        let b = json_byte(s, i)
+        if b < 48 || b > 57 { return .Err("json number is malformed") }
+        loop {
+            let d = json_byte(s, i)
+            if d < 48 || d > 57 { break }
+            i = i + 1
+        }
+    }
+    let e = json_byte(s, i)
+    if e == 101 || e == 69 {
+        i = i + 1
+        let sign = json_byte(s, i)
+        if sign == 43 || sign == 45 { i = i + 1 }
+        let b = json_byte(s, i)
+        if b < 48 || b > 57 { return .Err("json number is malformed") }
+        loop {
+            let d = json_byte(s, i)
+            if d < 48 || d > 57 { break }
+            i = i + 1
+        }
+    }
+    .Ok(i)
+}
+
+fn json_scan_value(s: str, pos: u64, depth: u64) -> Result<u64, str> {
+    let start = json_skip_ws(s, pos)
+    let b = json_byte(s, start)
+    if b == 123 {
+        if depth >= MAX_WEBHOOK_JSON_DEPTH {
+            return .Err("json nesting is too deep")
+        }
+        let keys = Vec.new<str>()
+        let i = json_skip_ws(s, start + 1)
+        if json_byte(s, i) == 125 { return .Ok(i + 1) }
+        loop {
+            i = json_skip_ws(s, i)
+            if json_byte(s, i) != 34 {
+                return .Err("json object key must be a string")
+            }
+            let scanned = json_scan_string(s, i)
+            if scanned is .Err(m) { return .Err(m.clone()) }
+            let key_end = match scanned { .Ok(v) => v, .Err(_) => i }
+            keys.push(json_decode_key(s, i, key_end))
+            i = json_skip_ws(s, key_end)
+            if json_byte(s, i) != 58 {
+                return .Err("json object entry needs a colon")
+            }
+            let value = json_scan_value(s, i + 1, depth + 1)
+            if value is .Err(m) { return .Err(m.clone()) }
+            i = json_skip_ws(s, match value { .Ok(v) => v, .Err(_) => i })
+            let next = json_byte(s, i)
+            if next == 44 {
+                i = i + 1
+                continue
+            }
+            if next == 125 {
+                i = i + 1
+                break
+            }
+            return .Err("json object is malformed")
+        }
+        keys.sort()
+        let k: u64 = 1
+        loop {
+            if k >= keys.len() { break }
+            if keys[k] == keys[k - 1] {
+                return .Err("json repeats an object key")
+            }
+            k = k + 1
+        }
+        return .Ok(i)
+    }
+    if b == 91 {
+        if depth >= MAX_WEBHOOK_JSON_DEPTH {
+            return .Err("json nesting is too deep")
+        }
+        let i = json_skip_ws(s, start + 1)
+        if json_byte(s, i) == 93 { return .Ok(i + 1) }
+        loop {
+            let value = json_scan_value(s, i, depth + 1)
+            if value is .Err(m) { return .Err(m.clone()) }
+            i = json_skip_ws(s, match value { .Ok(v) => v, .Err(_) => i })
+            let next = json_byte(s, i)
+            if next == 44 {
+                i = i + 1
+                continue
+            }
+            if next == 93 { return .Ok(i + 1) }
+            return .Err("json array is malformed")
+        }
+    }
+    if b == 34 { return json_scan_string(s, start) }
+    if b == 116 { return json_scan_literal(s, start, "true") }
+    if b == 102 { return json_scan_literal(s, start, "false") }
+    if b == 110 { return json_scan_literal(s, start, "null") }
+    if b == 45 || (b >= 48 && b <= 57) {
+        return json_scan_number(s, start)
+    }
+    .Err("json value is malformed")
+}
+
+// Refuse a JSON document in which any object, at any depth,
+// repeats a key (compared decoded), and refuse anything that
+// is not exactly one well-formed JSON value within the
+// webhook payload and nesting caps. This is the check to run
+// before reading a webhook payload's `data` with any JSON
+// consumer, or use `parse_webhook_event_strict`, which runs
+// it for you. It validates shape and key uniqueness only;
+// it does not extract values.
+pub fn validate_json_no_duplicate_keys(json: str) -> Result<(), str> {
+    if json.is_empty() || json.len() > MAX_WEBHOOK_PAYLOAD_BYTES {
+        return .Err("json size is invalid")
+    }
+    let scanned = json_scan_value(json, 0, 0)
+    if scanned is .Err(m) { return .Err(m.clone()) }
+    let end = match scanned { .Ok(v) => v, .Err(_) => 0 }
+    if json_skip_ws(json, end) != json.len() {
+        return .Err("json has trailing data")
+    }
+    .Ok(())
+}
+
 // Parse the envelope of a verified payload: a JSON object with
-// string "id" and "type" fields and an integer "created" (or
-// "created_at") field. The raw payload is kept on the event so
-// the caller can read the rest with its own JSON handling.
-// Verify the signature first; never parse-then-trust.
+// string "id" and "type" fields and a required integer "created"
+// (or "created_at") field. The raw payload is kept on the event
+// so the caller can read the rest with its own JSON handling.
+// Verify the signature first; never parse-then-trust. Then check
+// the event's age against the signed timestamp with
+// `parse_verified_webhook_event` or `event_created_freshness`.
+// The whole document is duplicate-checked first (the same
+// scan `validate_json_no_duplicate_keys` runs): a repeated
+// key nested inside `data` is refused, so two consumers of
+// that `data` cannot read different values from one verified
+// delivery, and malformed JSON or nesting past
+// MAX_WEBHOOK_JSON_DEPTH fails closed. There is no lenient
+// envelope-only parser to adopt by accident;
+// `parse_webhook_event_strict` is the same check under the
+// explicit name.
 pub fn parse_webhook_event(payload: str) -> Result<WebhookEvent, str> {
-    if payload.is_empty() || payload.len() > 1048576 {
+    if payload.is_empty() || payload.len() > MAX_WEBHOOK_PAYLOAD_BYTES {
         return .Err("webhook payload size is invalid")
     }
+    let valid = validate_json_no_duplicate_keys(payload)
+    if valid is .Err(m) { return .Err(m.clone()) }
     let doc = (try std.json.Doc.parse(payload)).ok()
     if doc is .None { return .Err("webhook payload is not valid JSON") }
     let d = match doc { .Some(v) => v, .None => return .Err("webhook payload is not valid JSON") }
@@ -1433,65 +3050,620 @@ pub fn parse_webhook_event(payload: str) -> Result<WebhookEvent, str> {
     let type_cur = std.json.Cursor.new(bytes_of(payload))
     let event_type = (try type_cur.opt_str("type")).ok() ?? .None
     if event_type is .None { return .Err("webhook type must be a string") }
+    // "created" (or its "created_at" alias) is required: an
+    // event without a creation time cannot be checked for
+    // freshness, and defaulting it to 0 would silently accept
+    // undated events. Both spellings present must agree.
+    if !keys.contains("created") && !keys.contains("created_at") {
+        return .Err("webhook payload needs a created field")
+    }
     let created_at: i64 = 0
-    if keys.contains("created") || keys.contains("created_at") {
-        let field = if keys.contains("created") { "created" } else { "created_at" }
-        let created_cur = std.json.Cursor.new(bytes_of(payload))
-        let created = (try created_cur.opt_i64(field)).ok() ?? .None
-        if created is .None {
-            return .Err("webhook ${field} must be an integer")
+    let seen_created = false
+    for field in ["created", "created_at"] {
+        if keys.contains(field) {
+            let created_cur = std.json.Cursor.new(bytes_of(payload))
+            let created = (try created_cur.opt_i64(field)).ok() ?? .None
+            if created is .None {
+                return .Err("webhook ${field} must be an integer")
+            }
+            let value = created ?? 0
+            if seen_created && value != created_at {
+                return .Err("webhook created and created_at disagree")
+            }
+            created_at = value
+            seen_created = true
         }
-        created_at = created ?? 0
     }
     WebhookEvent.new(id ?? "", event_type ?? "", created_at, payload)
 }
 
-// Duplicate-delivery guard: the first sighting of an event id
-// returns true and records it; repeats inside the retention
-// window return false. Pair with signature verification: check
-// the signature, then this store, then handle the event.
-pub struct EventStore {
-    seen: Map<str, i64>
+// Freshness of an event's creation time against the timestamp
+// its delivery was signed at. A provider retry re-signs an old
+// event with a fresh signature timestamp, so signature freshness
+// alone says nothing about event age: without this check an
+// event created long ago can be replayed as if new. The age
+// window is the caller's policy (a retry horizon, not the
+// signature tolerance): an event created more than
+// `max_age_seconds` before the signed timestamp is refused.
+// The future side is not symmetric: an event created after it
+// was signed is clock skew, not age, so it is capped at
+// `MAX_EVENT_FUTURE_SKEW_SECONDS` (1 hour, the same bound
+// `EventStore.claim` enforces) however wide the age window is.
+// With a 30-day retry horizon the symmetric check accepted an
+// event dated 29 days in the future as fresh. Returns the
+// event age in seconds when fresh (negative inside the skew).
+pub fn event_created_freshness(
+    event: WebhookEvent,
+    signed_timestamp: i64,
+    max_age_seconds: i64,
+) -> Result<i64, str> {
+    if signed_timestamp < 0 {
+        return .Err("signed timestamp must not be negative")
+    }
+    if max_age_seconds < 0 || max_age_seconds > 2592000 {
+        return .Err("max_age_seconds must be between 0 and 2592000")
+    }
+    // A hand-built event bypasses WebhookEvent.new, so refuse a
+    // non-positive creation time here too: besides being undated,
+    // subtracting i64 minimum from a large signed timestamp
+    // would overflow instead of answering.
+    if event.created_at <= 0 {
+        return .Err("event created_at must be positive")
+    }
+    let age = signed_timestamp - event.created_at
+    let future_limit = if max_age_seconds < MAX_EVENT_FUTURE_SKEW_SECONDS {
+        max_age_seconds
+    } else {
+        MAX_EVENT_FUTURE_SKEW_SECONDS
+    }
+    if age > max_age_seconds || age < -future_limit {
+        return .Err("webhook event created time is outside the freshness window")
+    }
+    .Ok(age)
 }
 
-pub fn EventStore.new() -> EventStore {
-    EventStore { seen: Map.new<str, i64>() }
+// Parse a verified payload and check its creation-time freshness
+// in one step. `signed_timestamp` is the value `verify_webhook`
+// returned for this delivery.
+pub fn parse_verified_webhook_event(
+    payload: str,
+    signed_timestamp: i64,
+    max_age_seconds: i64,
+) -> Result<WebhookEvent, str> {
+    let parsed = parse_webhook_event(payload)
+    if parsed is .Err(m) { return .Err(m.clone()) }
+    let event = match parsed {
+        .Ok(v) => v,
+        .Err(_) => WebhookEvent {
+            id: "", event_type: "", created_at: 0, payload: "",
+        },
+    }
+    let fresh = event_created_freshness(event, signed_timestamp, max_age_seconds)
+    if fresh is .Err(m) { return .Err(m.clone()) }
+    .Ok(event)
+}
+
+// The explicit name for `parse_webhook_event`, which now
+// always runs the whole-document duplicate-key scan first
+// so no envelope field is trusted from a payload whose
+// `data` two readers could read differently: a repeated
+// key at any depth -- plain, escaped, or inside an array
+// element -- refuses the delivery, as do malformed JSON
+// and nesting past MAX_WEBHOOK_JSON_DEPTH. Kept so callers
+// who adopted the strict name in r7 keep compiling and so
+// new code can state the requirement at the call site.
+pub fn parse_webhook_event_strict(
+    payload: str,
+) -> Result<WebhookEvent, str> {
+    parse_webhook_event(payload)
+}
+
+// Explicit-strict parsing and creation-time freshness in
+// one step; `parse_verified_webhook_event` is equally
+// strict, this name just says so at the call site.
+pub fn parse_verified_webhook_event_strict(
+    payload: str,
+    signed_timestamp: i64,
+    max_age_seconds: i64,
+) -> Result<WebhookEvent, str> {
+    let parsed = parse_webhook_event_strict(payload)
+    if parsed is .Err(m) { return .Err(m.clone()) }
+    let event = match parsed {
+        .Ok(v) => v,
+        .Err(_) => WebhookEvent {
+            id: "", event_type: "", created_at: 0, payload: "",
+        },
+    }
+    let fresh = event_created_freshness(event, signed_timestamp, max_age_seconds)
+    if fresh is .Err(m) { return .Err(m.clone()) }
+    .Ok(event)
+}
+
+// ---------- event store (two-phase duplicate guard) ----------
+
+// Duplicate-delivery guard with two phases, mirroring the
+// idempotency store's fencing:
+//
+//   claim(principal, event, now, lease_ttl)
+//       -> Claimed(claim) | Duplicate | InProgress, or Err when
+//          the same event id was already seen with a different
+//          payload or type (an alarm, never a silent duplicate).
+//   ... run the handler ...
+//   complete(claim, now, retention)   handler succeeded
+//   release(claim, now)               handler failed; a
+//                                     redelivery may claim again
+//   renew(claim, now, ttl)            heartbeat for long handlers
+//
+// Marking an event seen before the handler runs (the old
+// one-phase check_and_mark) loses the event forever when the
+// handler then fails or crashes: the provider's redelivery is
+// refused as a duplicate. Here nothing is final until complete,
+// a released claim can be redelivered, and a claim whose lease
+// expires without completion (handler crashed) can be taken over
+// by a redelivery under a higher fencing token, which fences the
+// stale claim out of complete/release/renew. Size the lease to
+// the handler and renew for long work: a handler still running
+// past its lease can be processed twice, so handlers must still
+// be idempotent or transactional on the event id -- this store
+// gives at-least-once delivery with duplicate suppression, not
+// exactly-once execution. Claims are namespaced by principal
+// (the receiving account/endpoint), like idempotency records.
+pub struct EventClaim {
+    pub principal: str
+    pub event_id: str
+    pub event_type: str
+    pub payload_hash: str
+    pub fencing_token: i64
+    pub token: str
+    pub lease_expires_at: i64
+}
+
+pub enum EventClaimDecision {
+    Claimed(EventClaim)
+    Duplicate
+    InProgress
+}
+
+pub fn EventClaimDecision.name(decision: EventClaimDecision) -> str {
+    match decision {
+        .Claimed(_) => "claimed",
+        .Duplicate => "duplicate",
+        .InProgress => "in_progress",
+    }
+}
+
+pub struct EventRecord {
+    pub principal: str
+    pub event_id: str
+    pub event_type: str
+    pub payload_hash: str
+    pub completed: bool
+    pub claimed_at: i64
+    // Retention deadline of a completed record; 0 while claimed.
+    pub expires_at: i64
+    // Deadline by which the claim holder must complete or renew.
+    pub lease_expires_at: i64
+    fencing_token: i64
+    claim_token_hash: str
+}
+
+pub struct EventStore {
+    records: Map<str, EventRecord>
+    secret: str
+    next_fencing_token: i64
+    // Record cap; `new` sets DEFAULT_STORE_MAX_RECORDS and
+    // `new_with_cap` sizes it. Never 0 in a constructed store.
+    max_records: u64
+}
+
+// The secret (at least 32 bytes, from your secret manager) keys
+// the claim tokens, as in IdempotencyStore. Rotating it
+// invalidates outstanding claims; completed records still answer
+// Duplicate.
+pub fn EventStore.new(secret: str) -> Result<EventStore, str> {
+    if secret.len() < 32 || secret.len() > 255 || has_control(secret)
+        || is_degenerate_secret_text(secret) {
+        return .Err("event store secret must be 32-255 bytes without control characters and not a repeated pattern")
+    }
+    .Ok(EventStore {
+        records: Map.new<str, EventRecord>(),
+        secret: secret.clone(),
+        next_fencing_token: 1,
+        max_records: DEFAULT_STORE_MAX_RECORDS,
+    })
+}
+
+// `new` with an explicit cap on recorded events, mirroring
+// `IdempotencyStore.new_with_cap`. At the cap, claiming a
+// genuinely new event id fails closed with an error -- the
+// delivery is not acknowledged as handled, so the provider
+// redelivers instead of the event being silently dropped --
+// while Duplicate and InProgress answers, takeover of an
+// abandoned claim, and reclaiming a completed record past
+// retention (all the same record, no growth) are unaffected.
+// Nothing is evicted to make room: evicting a completed
+// record would let its redelivery be handled twice. A cap of
+// 0 is refused; there is no unbounded constructor.
+pub fn EventStore.new_with_cap(
+    secret: str,
+    max_records: u64,
+) -> Result<EventStore, str> {
+    if max_records == 0 {
+        return .Err("event store record cap must be positive")
+    }
+    let store = match EventStore.new(secret) {
+        .Ok(v) => v,
+        .Err(m) => return .Err(m.clone()),
+    }
+    store.max_records = max_records
+    .Ok(store)
 }
 
 pub fn EventStore.len(store: EventStore) -> u64 {
-    store.seen.len()
+    store.records.len()
 }
 
-pub fn EventStore.check_and_mark(
-    mut store: EventStore,
+// The record cap this store was constructed with.
+pub fn EventStore.max_records(store: EventStore) -> u64 {
+    store.max_records
+}
+
+fn event_record_key(principal: str, event_id: str) -> str {
+    fingerprint_fields(["event-record-v1", principal.clone(), event_id.clone()])
+}
+
+// Hash of everything that identifies the event's content, so the
+// same id redelivered with a different payload, type, or
+// creation time is detected instead of swallowed as a duplicate.
+pub fn webhook_event_hash(event: WebhookEvent) -> str {
+    fingerprint_fields([
+        "webhook-event-v1",
+        event.id.clone(),
+        event.event_type.clone(),
+        "${event.created_at}",
+        event.payload.clone(),
+    ])
+}
+
+pub fn EventStore.lookup(
+    store: EventStore,
+    principal: str,
     event_id: str,
-    now: i64,
-    retention_seconds: i64,
-) -> Result<bool, str> {
-    let err = ref_error(event_id, "event id")
-    if !err.is_empty() { return .Err(err) }
-    if retention_seconds <= 0 || retention_seconds > 2592000 {
-        return .Err("retention_seconds must be between 1 and 2592000")
+) -> Option<EventRecord> {
+    if !is_valid_ref(principal) || !is_valid_ref(event_id) {
+        return .None
     }
-    let existing = store.seen.lookup(event_id)
-    if existing is .Some(expires_at) && now < expires_at {
-        return .Ok(false)
+    match store.records.lookup(event_record_key(principal, event_id)) {
+        .Some(record) => .Some(record.clone()),
+        .None => .None,
     }
-    store.seen.insert(event_id.clone(), now + retention_seconds)
-    .Ok(true)
 }
 
+fn event_claim_token_for(
+    secret: str,
+    principal: str,
+    event_id: str,
+    payload_hash: str,
+    fencing_token: i64,
+) -> str {
+    // HMAC under the store secret, like the idempotency lease
+    // token: a plain SHA-256 with the secret as a field is not
+    // a MAC construction and must not be what stands between
+    // a guessed event id and a forged claim.
+    hmac_fields(secret, [
+        "event-claim-v2",
+        principal.clone(),
+        event_id.clone(),
+        payload_hash.clone(),
+        "${fencing_token}",
+    ])
+}
+
+fn event_claim_token_hash(secret: str, token: str) -> str {
+    hmac_fields(secret, ["event-claim-hash-v2", token.clone()])
+}
+
+fn event_claim_owns(
+    secret: str,
+    record: EventRecord,
+    claim: EventClaim,
+) -> bool {
+    let principal_ok = record.principal == claim.principal
+    let id_ok = record.event_id == claim.event_id
+    let hash_ok = constant_time_eq_str(record.payload_hash, claim.payload_hash)
+    let generation_ok = record.fencing_token == claim.fencing_token
+    let token_ok = constant_time_eq_str(
+        record.claim_token_hash,
+        event_claim_token_hash(secret, claim.token),
+    )
+    principal_ok && id_ok && hash_ok && generation_ok && token_ok
+}
+
+// As `lease_shape_ok`, for event claims: shape is checked
+// before any hashing of hand-supplied fields.
+fn event_claim_shape_ok(claim: EventClaim) -> bool {
+    is_valid_ref(claim.principal)
+        && is_valid_ref(claim.event_id)
+        && !claim.event_type.is_empty()
+        && claim.event_type.len() <= 128
+        && !has_control(claim.event_type)
+        && !claim.event_type.contains(" ")
+        && !has_unicode_space(claim.event_type)
+        && !has_joiner(claim.event_type)
+        && is_hex_token(claim.payload_hash)
+        && is_hex_token(claim.token)
+}
+
+fn claimed_event_record(
+    store: EventStore,
+    claim: EventClaim,
+) -> Result<EventRecord, str> {
+    if !event_claim_shape_ok(claim) {
+        return .Err("event claim does not own this event")
+    }
+    let existing = store.records.lookup(
+        event_record_key(claim.principal, claim.event_id),
+    )
+    let record = match existing {
+        .Some(v) => v.clone(),
+        .None => return .Err("event is not claimed"),
+    }
+    if !event_claim_owns(store.secret, record, claim) {
+        return .Err("event claim does not own this event")
+    }
+    .Ok(record)
+}
+
+// Claim an event for handling. Outcomes:
+// - Claimed(claim): this caller runs the handler, then completes
+//   or releases through the claim before its lease deadline.
+// - Duplicate: the event already completed inside retention;
+//   acknowledge the delivery without handling it again.
+// - InProgress: another claim holds the event inside its lease.
+// - Err: the event id was already seen (claimed or completed)
+//   with a different payload/type/created. That is never a
+//   benign duplicate; alarm on it.
+// A claim left incomplete past its lease (handler crashed) is
+// taken over by the next claim under a higher fencing token; a
+// completed record past retention is treated as absent.
+pub fn EventStore.claim(
+    mut store: EventStore,
+    principal: str,
+    event: WebhookEvent,
+    now: i64,
+    lease_ttl_seconds: i64,
+) -> Result<EventClaimDecision, str> {
+    let principal_err = ref_error(principal, "principal")
+    if !principal_err.is_empty() { return .Err(principal_err) }
+    let event_err = event.validate()
+    if !event_err.is_empty() { return .Err(event_err) }
+    let err = ttl_error(now, lease_ttl_seconds)
+    if !err.is_empty() { return .Err(err) }
+    let payload_hash = webhook_event_hash(event)
+    let record_key = event_record_key(principal, event.id)
+    let existing = store.records.lookup(record_key)
+    if existing is .Some(record) {
+        // Only a completed record past retention frees the id for
+        // reuse. In every other state -- live claim, expired
+        // claim awaiting takeover, completed inside retention --
+        // the same id with different content is an alarm, never a
+        // silent duplicate or a quiet takeover.
+        let reusable = record.completed && now >= record.expires_at
+        if !reusable {
+            if !constant_time_eq_str(record.payload_hash, payload_hash)
+                || record.event_type != event.event_type {
+                return .Err(
+                    "event id was already seen with a different payload",
+                )
+            }
+            if record.completed { return .Ok(.Duplicate) }
+            if now < record.lease_expires_at {
+                return .Ok(.InProgress)
+            }
+            // Incomplete claim past its lease: fall through to
+            // takeover under a higher fencing token.
+        }
+    }
+    // A newly claimed event (first sight, takeover, or an id
+    // whose completed record passed retention) must be plausibly
+    // dated: older than every freshness/retention window this
+    // package supports, or created far in the future, is refused
+    // here even if the caller skipped the freshness check, so a
+    // pruned record cannot resurrect an ancient event as new.
+    // Duplicate/InProgress answers above are unaffected.
+    // Compared by subtraction, never `now + skew`: a claim time
+    // near i64 maximum (ttl_error still admits it with a short
+    // lease) would overflow the addition and trap instead of
+    // answering. Both differences are safe here because
+    // event.validate() required created_at > 0 and ttl_error
+    // required now >= 0.
+    if (event.created_at > now
+            && event.created_at - now > MAX_EVENT_FUTURE_SKEW_SECONDS)
+        || (now > event.created_at
+            && now - event.created_at > MAX_EVENT_AGE_SECONDS) {
+        return .Err("webhook event created time is outside the claim window")
+    }
+    // The cap refuses only growth, as in the
+    // idempotency store: Duplicate/InProgress were answered
+    // above, and takeover or reclaim replaces the same record.
+    if existing is .None && store.max_records > 0
+        && store.records.len() >= store.max_records {
+        return .Err("event store is at its record cap")
+    }
+    if store.next_fencing_token >= I64_MAX {
+        return .Err("event fencing token space is exhausted")
+    }
+    let fencing_token = store.next_fencing_token
+    store.next_fencing_token = fencing_token + 1
+    let token = event_claim_token_for(
+        store.secret, principal, event.id, payload_hash, fencing_token,
+    )
+    let lease_expires_at = now + lease_ttl_seconds
+    store.records.insert(record_key, EventRecord {
+        principal: principal.clone(),
+        event_id: event.id.clone(),
+        event_type: event.event_type.clone(),
+        payload_hash: payload_hash.clone(),
+        completed: false,
+        claimed_at: now,
+        expires_at: 0,
+        lease_expires_at: lease_expires_at,
+        fencing_token: fencing_token,
+        claim_token_hash: event_claim_token_hash(store.secret, token),
+    })
+    .Ok(.Claimed(EventClaim {
+        principal: principal.clone(),
+        event_id: event.id.clone(),
+        event_type: event.event_type.clone(),
+        payload_hash: payload_hash,
+        fencing_token: fencing_token,
+        token: token.clone(),
+        lease_expires_at: lease_expires_at,
+    }))
+}
+
+// Mark the handler as succeeded. Only the claim holder may
+// complete, only before the lease deadline; the completed record
+// then answers Duplicate for the retention window (keep it at
+// least as long as the provider's redelivery horizon -- often
+// days). Retention is the replay horizon and no floor is
+// enforced: after it ends, pruned or not, the same event id can
+// be claimed and handled again while the event is still inside
+// the claim age window, and the same id with a different payload
+// is then treated as a new event instead of alarming, so a
+// short retention also shortens the mismatch alarm. Only an
+// event older than `MAX_EVENT_AGE_SECONDS` stays refused after
+// retention. Repeating the same completion inside retention is
+// harmless.
+pub fn EventStore.complete(
+    mut store: EventStore,
+    claim: EventClaim,
+    now: i64,
+    retention_ttl_seconds: i64,
+) -> Result<(), str> {
+    let err = ttl_error(now, retention_ttl_seconds)
+    if !err.is_empty() { return .Err(err) }
+    let record = match claimed_event_record(store, claim) {
+        .Ok(v) => v,
+        .Err(m) => return .Err(m.clone()),
+    }
+    if now < record.claimed_at {
+        return .Err("now is before the event claim was created")
+    }
+    if record.completed {
+        if now >= record.expires_at {
+            return .Err("event record retention has expired")
+        }
+        return .Ok(())
+    }
+    if now >= record.lease_expires_at {
+        return .Err("event claim lease has expired")
+    }
+    record.completed = true
+    record.expires_at = now + retention_ttl_seconds
+    store.records.insert(
+        event_record_key(record.principal, record.event_id), record,
+    )
+    .Ok(())
+}
+
+// Heartbeat: extend the claim lease (never shorten it). Only the
+// holder may renew, and only before the current deadline.
+pub fn EventStore.renew(
+    mut store: EventStore,
+    claim: EventClaim,
+    now: i64,
+    ttl_seconds: i64,
+) -> Result<EventClaim, str> {
+    let err = ttl_error(now, ttl_seconds)
+    if !err.is_empty() { return .Err(err) }
+    let record = match claimed_event_record(store, claim) {
+        .Ok(v) => v,
+        .Err(m) => return .Err(m.clone()),
+    }
+    if now < record.claimed_at {
+        return .Err("now is before the event claim was created")
+    }
+    if record.completed {
+        return .Err("event is already completed")
+    }
+    if now >= record.lease_expires_at {
+        return .Err("event claim lease has expired")
+    }
+    if now + ttl_seconds > record.lease_expires_at {
+        record.lease_expires_at = now + ttl_seconds
+        store.records.insert(
+            event_record_key(record.principal, record.event_id),
+            record.clone(),
+        )
+    }
+    .Ok(EventClaim {
+        principal: claim.principal.clone(),
+        event_id: claim.event_id.clone(),
+        event_type: claim.event_type.clone(),
+        payload_hash: claim.payload_hash.clone(),
+        fencing_token: claim.fencing_token,
+        token: claim.token.clone(),
+        lease_expires_at: record.lease_expires_at,
+    })
+}
+
+// Drop a claim whose handler failed, so the provider's
+// redelivery can claim and handle the event again. Only the
+// holder may release, only before the lease deadline, and
+// completed records are never released.
+pub fn EventStore.release(
+    mut store: EventStore,
+    claim: EventClaim,
+    now: i64,
+) -> Result<(), str> {
+    if now < 0 { return .Err("now must not be negative") }
+    let record = match claimed_event_record(store, claim) {
+        .Ok(v) => v,
+        .Err(m) => return .Err(m.clone()),
+    }
+    if now < record.claimed_at {
+        return .Err("now is before the event claim was created")
+    }
+    if record.completed {
+        return .Err("event is already completed")
+    }
+    if now >= record.lease_expires_at {
+        return .Err("event claim lease has expired")
+    }
+    store.records.remove(
+        event_record_key(record.principal, record.event_id),
+    )
+    .Ok(())
+}
+
+// Remove completed records past their retention deadline;
+// returns how many were removed. Incomplete claims are kept so a
+// redelivery can take them over (and a payload mismatch under
+// the same id still alarms) until they are claimed again.
 pub fn EventStore.prune(mut store: EventStore, now: i64) -> u64 {
     let expired = Vec.new<str>()
-    store.seen.for_each({ k, expires_at =>
-        if now >= expires_at { expired.push(k.clone()) }
+    store.records.for_each({ k, record =>
+        if record.completed && now >= record.expires_at {
+            expired.push(k.clone())
+        }
     })
-    for key in expired { store.seen.remove(key) }
+    for key in expired { store.records.remove(key) }
     expired.len()
 }
 
 // ---------- refunds ----------
-
+//
+// There is deliberately no dispute/chargeback model here. A
+// chargeback is the bank reversing the capture outside this
+// ledger: it is not a refund, it does not settle a pending
+// refund, and `refundable_amount()` does not subtract it. If
+// a dispute opens on a payment, freeze new refunds for it in
+// your own layer until the dispute resolves -- refunding a
+// payment the bank already clawed back pays the customer
+// twice -- and reconcile the captured amount there. Dispute
+// webhook events (`dispute.created` and friends) parse through
+// the generic envelope like any other event type.
 @derive(Copy)
 pub enum RefundStatus {
     Pending
@@ -1538,8 +3710,11 @@ pub fn Refund.new(
     let refund = Refund {
         id: id.clone(),
         payment_ref: payment_ref.clone(),
-        amount: amount.clone(),
-        reason: reason.trim(),
+        amount: Money {
+            minor: amount.minor,
+            currency: normalize_currency(amount.currency),
+        },
+        reason: trim_text(reason),
         status: .Pending,
         created_at: created_at,
         idempotency_key: idempotency_key.clone(),
@@ -1560,7 +3735,8 @@ pub fn Refund.validate(refund: Refund) -> str {
     if refund.amount.minor <= 0 {
         return "refund amount must be positive"
     }
-    if refund.reason.len() > 200 || has_control(refund.reason) {
+    let reason = trim_text(refund.reason)
+    if reason.len() > 200 || has_control(reason) {
         return "refund reason is invalid"
     }
     if refund.created_at < 0 { return "refund created_at must not be negative" }
@@ -1577,7 +3753,14 @@ pub fn Refund.is_terminal(refund: Refund) -> bool {
 
 // Pending -> Succeeded / Failed / Canceled. A settled refund
 // keeps its outcome; record corrections as new refunds.
+// Fields are public for reading, so transitions re-validate
+// first, like checkout transitions: a hand-built or mutated
+// refund with a negative amount, an invalid currency, or a
+// control-laden reason must not settle just because its status
+// still says pending.
 pub fn Refund.mark_succeeded(mut refund: Refund) -> Result<(), str> {
+    let valid_err = refund.validate()
+    if !valid_err.is_empty() { return .Err(valid_err) }
     if !(refund.status is .Pending) {
         return .Err("refund is ${refund.status.name()}, not pending")
     }
@@ -1586,6 +3769,8 @@ pub fn Refund.mark_succeeded(mut refund: Refund) -> Result<(), str> {
 }
 
 pub fn Refund.mark_failed(mut refund: Refund) -> Result<(), str> {
+    let valid_err = refund.validate()
+    if !valid_err.is_empty() { return .Err(valid_err) }
     if !(refund.status is .Pending) {
         return .Err("refund is ${refund.status.name()}, not pending")
     }
@@ -1594,6 +3779,8 @@ pub fn Refund.mark_failed(mut refund: Refund) -> Result<(), str> {
 }
 
 pub fn Refund.cancel(mut refund: Refund) -> Result<(), str> {
+    let valid_err = refund.validate()
+    if !valid_err.is_empty() { return .Err(valid_err) }
     if !(refund.status is .Pending) {
         return .Err("refund is ${refund.status.name()}, not pending")
     }
@@ -1606,14 +3793,25 @@ pub fn Refund.cancel(mut refund: Refund) -> Result<(), str> {
 // time are deliberately excluded, so a retry that mints a fresh
 // id still fingerprints as the same operation, while the same
 // idempotency key carrying a different amount, currency, reason,
-// or payment fingerprints as a conflict.
+// or payment fingerprints as a conflict. An invalid currency
+// code fingerprints as its raw text, never as the empty string
+// normalize_currency returns for every invalid code: otherwise
+// a hand-built refund in "US" and one in "EU" would fingerprint
+// identically and replay each other. Valid codes fingerprint
+// exactly as before.
 pub fn refund_fingerprint(refund: Refund) -> str {
+    let normalized = normalize_currency(refund.amount.currency)
+    let currency = if normalized.is_empty() {
+        refund.amount.currency.clone()
+    } else {
+        normalized
+    }
     fingerprint_fields([
         "refund",
         refund.payment_ref.clone(),
-        normalize_currency(refund.amount.currency),
+        currency,
         "${refund.amount.minor}",
-        refund.reason.trim(),
+        trim_text(refund.reason),
     ])
 }
 
@@ -1649,10 +3847,24 @@ pub fn RefundAddOutcome.refund(outcome: RefundAddOutcome) -> Refund {
 // any that would push the reserved total (pending + succeeded)
 // past the captured amount. Failed and canceled refunds release
 // their reservation.
+// The captured amount and payment reference are private: they
+// are the cap every refund is checked against, so letting a
+// caller assign `ledger.captured` (or repoint the ledger at
+// another payment) after construction would silently raise the
+// cap past what was actually captured. Read them through
+// `payment_ref()` and `captured()`.
 pub struct RefundLedger {
-    pub payment_ref: str
-    pub captured: Money
+    payment: str
+    captured_amount: Money
     refunds: Vec<Refund>
+}
+
+pub fn RefundLedger.payment_ref(ledger: RefundLedger) -> str {
+    ledger.payment.clone()
+}
+
+pub fn RefundLedger.captured(ledger: RefundLedger) -> Money {
+    ledger.captured_amount.clone()
 }
 
 pub fn RefundLedger.new(payment_ref: str, captured: Money) -> Result<RefundLedger, str> {
@@ -1665,8 +3877,8 @@ pub fn RefundLedger.new(payment_ref: str, captured: Money) -> Result<RefundLedge
         return .Err("captured amount must be positive")
     }
     .Ok(RefundLedger {
-        payment_ref: payment_ref.clone(),
-        captured: Money {
+        payment: payment_ref.clone(),
+        captured_amount: Money {
             minor: captured.minor,
             currency: normalize_currency(captured.currency),
         },
@@ -1676,6 +3888,12 @@ pub fn RefundLedger.new(payment_ref: str, captured: Money) -> Result<RefundLedge
 
 pub fn RefundLedger.refunds(ledger: RefundLedger) -> Vec<Refund> {
     ledger.refunds.clone()
+}
+
+// Recorded refund count, without cloning the list. Bounded by
+// MAX_REFUNDS_PER_LEDGER for ledgers built through `add`.
+pub fn RefundLedger.len(ledger: RefundLedger) -> u64 {
+    ledger.refunds.len()
 }
 
 pub fn RefundLedger.refund_by_id(
@@ -1703,6 +3921,11 @@ pub fn RefundLedger.refund_by_idempotency_key(
     .None
 }
 
+// Sum of counted refunds. The plain addition cannot overflow:
+// `add` admits a refund only up to the refundable amount, so
+// pending plus succeeded never exceeds the captured amount
+// (itself a positive i64), however many partial refunds split
+// it, and failed/canceled refunds only release reservation.
 fn ledger_total(ledger: RefundLedger, include_pending: bool) -> Money {
     let total: i64 = 0
     for refund in ledger.refunds {
@@ -1710,7 +3933,7 @@ fn ledger_total(ledger: RefundLedger, include_pending: bool) -> Money {
             || (include_pending && refund.status is .Pending)
         if counts { total = total + refund.amount.minor }
     }
-    Money { minor: total, currency: ledger.captured.currency.clone() }
+    Money { minor: total, currency: ledger.captured_amount.currency.clone() }
 }
 
 // Succeeded refunds only.
@@ -1726,16 +3949,24 @@ pub fn RefundLedger.reserved_total(ledger: RefundLedger) -> Money {
 pub fn RefundLedger.refundable_amount(ledger: RefundLedger) -> Money {
     let reserved = ledger.reserved_total()
     Money {
-        minor: ledger.captured.minor - reserved.minor,
-        currency: ledger.captured.currency.clone(),
+        minor: ledger.captured_amount.minor - reserved.minor,
+        currency: ledger.captured_amount.currency.clone(),
     }
 }
 
 pub fn RefundLedger.is_fully_refunded(ledger: RefundLedger) -> bool {
-    ledger.refunded_total().minor == ledger.captured.minor
+    ledger.refunded_total().minor == ledger.captured_amount.minor
 }
 
-// Add a pending refund, idempotently. An idempotency key is
+// Add a pending refund, idempotently. At most
+// MAX_REFUNDS_PER_LEDGER refunds are recorded per capture,
+// settled or not: `add`/`settle`/lookups scan the recorded
+// refunds, and failed refunds release their reservation, so
+// an uncapped ledger could be grown without bound by repeated
+// failed attempts and every later operation would scan it
+// all. The cap is checked after the replay answer, so a retry
+// of a recorded key still replays (or conflicts) at the cap;
+// only a genuinely new refund is refused. An idempotency key is
 // required: without one a retry is indistinguishable from a
 // second refund. If the key is already recorded with the same
 // refund fingerprint, the recorded refund is returned as
@@ -1745,9 +3976,10 @@ pub fn RefundLedger.is_fully_refunded(ledger: RefundLedger) -> bool {
 // a different fingerprint is a conflict. Also rejects a
 // different payment, a currency change, a repeated refund id
 // under another key, and any amount beyond what remains
-// refundable. The replay check runs before the refundable cap,
-// so retrying a refund that consumed the whole capture still
-// replays instead of erroring.
+// refundable. The replay check runs before the status, payment,
+// currency, id, and refundable-cap checks, so a retry rebuilt
+// from a settled record, or retrying a refund that consumed the
+// whole capture, still replays instead of erroring.
 pub fn RefundLedger.add(
     mut ledger: RefundLedger,
     refund: Refund,
@@ -1757,15 +3989,14 @@ pub fn RefundLedger.add(
     if refund.idempotency_key.is_empty() {
         return .Err("refund idempotency key is required")
     }
-    if refund.payment_ref != ledger.payment_ref {
-        return .Err("refund belongs to a different payment")
-    }
-    if !(refund.status is .Pending) {
-        return .Err("only a pending refund can be added to the ledger")
-    }
-    if normalize_currency(refund.amount.currency) != ledger.captured.currency {
-        return .Err("refund currency does not match the captured currency")
-    }
+    // The key decides first, before status/payment/currency/id
+    // checks: a retry rebuilt from a settled record (status
+    // already succeeded/failed) or reusing an id that another
+    // refund in the ledger holds must still replay the recorded
+    // refund, never error in a way that tempts the caller to
+    // mint a new key and refund twice. The fingerprint covers
+    // payment, amount with currency, and reason, so a replay
+    // match cannot smuggle a different payment or currency in.
     for existing in ledger.refunds {
         if existing.idempotency_key == refund.idempotency_key {
             if refund_fingerprint(existing) == refund_fingerprint(refund) {
@@ -1773,6 +4004,21 @@ pub fn RefundLedger.add(
             }
             return .Err("idempotency key was used for a different refund")
         }
+    }
+    if ledger.refunds.len() >= MAX_REFUNDS_PER_LEDGER {
+        return .Err("refund ledger holds too many refunds")
+    }
+    if refund.payment_ref != ledger.payment {
+        return .Err("refund belongs to a different payment")
+    }
+    if !(refund.status is .Pending) {
+        return .Err("only a pending refund can be added to the ledger")
+    }
+    if normalize_currency(refund.amount.currency)
+        != ledger.captured_amount.currency {
+        return .Err("refund currency does not match the captured currency")
+    }
+    for existing in ledger.refunds {
         if existing.id == refund.id {
             return .Err("refund id is already in the ledger")
         }
@@ -1780,11 +4026,28 @@ pub fn RefundLedger.add(
     if refund.amount.minor > ledger.refundable_amount().minor {
         return .Err("refund exceeds the refundable amount")
     }
-    ledger.refunds.push(refund.clone())
-    .Ok(.Added(refund.clone()))
+    // Store the normalized form even for a hand-built refund, so
+    // the recorded currency/reason are the canonical ones the
+    // fingerprint was computed over.
+    let stored = Refund {
+        id: refund.id.clone(),
+        payment_ref: refund.payment_ref.clone(),
+        amount: Money {
+            minor: refund.amount.minor,
+            currency: normalize_currency(refund.amount.currency),
+        },
+        reason: trim_text(refund.reason),
+        status: refund.status,
+        created_at: refund.created_at,
+        idempotency_key: refund.idempotency_key.clone(),
+    }
+    ledger.refunds.push(stored.clone())
+    .Ok(.Added(stored))
 }
 
-// Settle a refund already in the ledger by id.
+// Settle a refund already in the ledger by id. Settling again
+// with the same outcome is a harmless no-op (duplicate provider
+// webhooks); settling to a different outcome is refused.
 pub fn RefundLedger.settle(
     mut ledger: RefundLedger,
     refund_id: str,
@@ -1797,6 +4060,13 @@ pub fn RefundLedger.settle(
     loop {
         if i >= ledger.refunds.len() { break }
         if ledger.refunds[i].id == refund_id {
+            // Repeating the same settlement (a redelivered
+            // provider webhook) is a no-op, not an error: the
+            // outcome and the reserved total do not change. A
+            // different terminal outcome still errors below.
+            if ledger.refunds[i].status.name() == outcome.name() {
+                return .Ok(())
+            }
             let refund = ledger.refunds[i].clone()
             let result: Result<(), str> = match outcome {
                 .Succeeded => refund.mark_succeeded(),

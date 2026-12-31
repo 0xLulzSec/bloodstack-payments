@@ -19,7 +19,7 @@ pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
             unit_amount: Money { minor: 499, currency: "USD" },
         },
     ]
-    let key = match derive_idempotency_key("checkout", ["order-1001", "USD 29.99"]) {
+    let key = match derive_idempotency_key("cust_42", "checkout", ["order-1001", "USD 29.99"]) {
         .Ok(v) => v,
         .Err(_) => "checkout_example_key",
     }
@@ -46,8 +46,11 @@ pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
 
     // In a real deployment the store secret comes from a secret
     // manager; it keys the lease tokens that fence each claim.
-    let store = match IdempotencyStore.new(
+    // Size the record cap to the retention window; the
+    // default constructor is capped too, never unbounded.
+    let store = match IdempotencyStore.new_with_cap(
         "example-idempotency-secret-0123456789",
+        DEFAULT_STORE_MAX_RECORDS,
     ) {
         .Ok(v) => v,
         .Err(m) => {
@@ -56,7 +59,7 @@ pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
         }
     }
     let fingerprint = checkout_fingerprint(session)
-    let first = store.begin(key, fingerprint, now, DEFAULT_IDEMPOTENCY_TTL_SECONDS)
+    let first = store.begin("cust_42", key, fingerprint, now, DEFAULT_IDEMPOTENCY_TTL_SECONDS)
     std.sys.Stdio.write_out("first attempt: ${decision_name(first)}\n")?
     let lease = match first {
         .Ok(.Started(v)) => v,
@@ -71,7 +74,7 @@ pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
     if completed is .Err(m) {
         std.sys.Stdio.write_out("complete error: ${m}\n")?
     }
-    let retry = store.begin(key, fingerprint, now + 5, DEFAULT_IDEMPOTENCY_TTL_SECONDS)
+    let retry = store.begin("cust_42", key, fingerprint, now + 5, DEFAULT_IDEMPOTENCY_TTL_SECONDS)
     std.sys.Stdio.write_out("retry after crash: ${decision_name(retry)}\n")?
 
     let done = session.complete(now + 60, "pay_example_1001")
@@ -93,9 +96,44 @@ pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
         .Ok(ts) => std.sys.Stdio.write_out("webhook verified at ${ts}\n")?,
         .Err(m) => std.sys.Stdio.write_out("webhook rejected: ${m}\n")?,
     }
-    let event = parse_webhook_event(payload)
+    // Parse with a creation-time freshness check, then claim the
+    // event before handling it: complete only after the handler
+    // succeeds, release on failure so a redelivery can retry.
+    let event = parse_verified_webhook_event_strict(payload, now + 60, 86400)
     match event {
-        .Ok(e) => std.sys.Stdio.write_out("event ${e.id}: ${e.event_type}\n")?,
+        .Ok(e) => {
+            std.sys.Stdio.write_out("event ${e.id}: ${e.event_type}\n")?
+            let events = match EventStore.new_with_cap(
+                "example-event-store-secret-0123456789",
+                DEFAULT_STORE_MAX_RECORDS,
+            ) {
+                .Ok(v) => v,
+                .Err(m) => {
+                    std.sys.Stdio.write_out("event store error: ${m}\n")?
+                    return
+                }
+            }
+            match events.claim("cust_42", e, now + 65, 300) {
+                .Ok(.Claimed(claim)) => {
+                    // ... handle the event here ...
+                    let done_claim = events.complete(
+                        claim, now + 66, DEFAULT_IDEMPOTENCY_TTL_SECONDS,
+                    )
+                    if done_claim is .Err(m) {
+                        std.sys.Stdio.write_out(
+                            "event complete error: ${m}\n",
+                        )?
+                    }
+                    std.sys.Stdio.write_out("event handled once\n")?
+                }
+                .Ok(decision) => std.sys.Stdio.write_out(
+                    "event ${decision.name()}\n",
+                )?,
+                .Err(m) => std.sys.Stdio.write_out(
+                    "event claim error: ${m}\n",
+                )?,
+            }
+        }
         .Err(m) => std.sys.Stdio.write_out("event parse error: ${m}\n")?,
     }
 

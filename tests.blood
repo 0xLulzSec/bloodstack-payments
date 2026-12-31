@@ -56,6 +56,7 @@ fn test_store() -> IdempotencyStore {
                     records: Map.new<str, IdempotencyRecord>(),
                     secret: "test-idempotency-secret-0123456789",
                     next_fencing_token: 1,
+                    max_records: 0,
                 },
             }
         }
@@ -66,8 +67,90 @@ fn lease_from(result: Result<IdempotencyDecision, str>) -> IdempotencyLease {
     match result {
         .Ok(.Started(lease)) => lease.clone(),
         _ => IdempotencyLease {
+            principal: "",
             key: "",
             fingerprint: "",
+            fencing_token: 0,
+            token: "",
+            lease_expires_at: 0,
+        },
+    }
+}
+
+
+fn session_with(
+    id: str,
+    expires_at: i64,
+    metadata: Map<str, str>,
+) -> CheckoutSession {
+    let result = CheckoutSession.new(
+        id, sample_items(), "cust_42",
+        "https://shop.example.com/success",
+        "https://shop.example.com/cancel",
+        1000, expires_at, "checkout_order-1001", metadata,
+    )
+    match result {
+        .Ok(v) => v,
+        .Err(m) => {
+            assert m == ""
+            sample_session()
+        }
+    }
+}
+
+fn url_accepted(url: str) -> bool {
+    CheckoutSession.new(
+        "cs_1", sample_items(), "",
+        url, "https://shop.example.com/cancel",
+        1000, 2800, "", Map.new<str, str>(),
+    ) is .Ok(_)
+}
+
+fn err_of(result: Result<i64, str>) -> str {
+    match result {
+        .Ok(_) => "",
+        .Err(m) => m.clone(),
+    }
+}
+
+fn test_event_store() -> EventStore {
+    match EventStore.new("test-event-store-secret-0123456789") {
+        .Ok(v) => v,
+        .Err(m) => {
+            assert m == ""
+            match EventStore.new("test-event-store-secret-0123456789") {
+                .Ok(v) => v,
+                .Err(_) => EventStore {
+                    records: Map.new<str, EventRecord>(),
+                    secret: "",
+                    next_fencing_token: 1,
+                    max_records: 0,
+                },
+            }
+        }
+    }
+}
+
+fn make_event(id: str, payload: str) -> WebhookEvent {
+    match WebhookEvent.new(id, "refund.succeeded", 1000, payload) {
+        .Ok(v) => v,
+        .Err(m) => {
+            assert m == ""
+            WebhookEvent {
+                id: "evt_bad", event_type: "x", created_at: 1, payload: "",
+            }
+        }
+    }
+}
+
+fn claim_from(result: Result<EventClaimDecision, str>) -> EventClaim {
+    match result {
+        .Ok(.Claimed(claim)) => claim.clone(),
+        _ => EventClaim {
+            principal: "",
+            event_id: "",
+            event_type: "",
+            payload_hash: "",
             fencing_token: 0,
             token: "",
             lease_expires_at: 0,
@@ -105,8 +188,8 @@ fn make_ledger(captured_minor: i64) -> RefundLedger {
         .Err(m) => {
             assert m == ""
             RefundLedger {
-                payment_ref: "pay_bad",
-                captured: usd(captured_minor),
+                payment: "pay_bad",
+                captured_amount: usd(captured_minor),
                 refunds: Vec.new<Refund>(),
             }
         }
@@ -343,9 +426,9 @@ test "idempotency key validation and derivation" {
     assert !is_valid_idempotency_key("short")
     assert !is_valid_idempotency_key("has space in it")
     assert !is_valid_idempotency_key("")
-    let a = derive_idempotency_key("checkout", ["order-1001", "USD 29.99"])
-    let b = derive_idempotency_key("checkout", ["order-1001", "USD 29.99"])
-    let c = derive_idempotency_key("checkout", ["order-1002", "USD 29.99"])
+    let a = derive_idempotency_key("tenant_1", "checkout", ["order-1001", "USD 29.99"])
+    let b = derive_idempotency_key("tenant_1", "checkout", ["order-1001", "USD 29.99"])
+    let c = derive_idempotency_key("tenant_1", "checkout", ["order-1002", "USD 29.99"])
     assert a is .Ok(_)
     assert match (a, b) {
         (.Ok(x), .Ok(y)) => x == y && x.starts_with("checkout_")
@@ -356,8 +439,8 @@ test "idempotency key validation and derivation" {
         (.Ok(x), .Ok(y)) => x != y,
         _ => false,
     }
-    assert derive_idempotency_key("", ["x"]) is .Err(_)
-    assert derive_idempotency_key("bad scope", ["x"]) is .Err(_)
+    assert derive_idempotency_key("tenant_1", "", ["x"]) is .Err(_)
+    assert derive_idempotency_key("tenant_1", "bad scope", ["x"]) is .Err(_)
     // Field boundaries cannot be shifted to forge a collision.
     assert fingerprint_fields(["ab", "c"]) != fingerprint_fields(["a", "bc"])
     assert fingerprint_fields(["a", "b"]) == fingerprint_fields(["a", "b"])
@@ -367,7 +450,7 @@ test "idempotency store distinguishes start replay progress conflict" {
     let store = test_store()
     let key = "checkout_order-1001"
     let fp = fingerprint_fields(["checkout", "order-1001"])
-    let first = store.begin(key, fp, 1000, 3600)
+    let first = store.begin("tenant_1", key, fp, 1000, 3600)
     assert first is .Ok(.Started(_))
     let lease = lease_from(first)
     assert lease.key == key
@@ -376,15 +459,15 @@ test "idempotency store distinguishes start replay progress conflict" {
     assert lease.token.len() == 64
     assert lease.lease_expires_at == 4600
     // Same key and request while the first attempt runs.
-    assert store.begin(key, fp, 1001, 3600) is .Ok(.InProgress)
+    assert store.begin("tenant_1", key, fp, 1001, 3600) is .Ok(.InProgress)
     // Same key, different request.
     let other = fingerprint_fields(["checkout", "order-9999"])
-    assert store.begin(key, other, 1001, 3600) is .Ok(.Conflict)
+    assert store.begin("tenant_1", key, other, 1001, 3600) is .Ok(.Conflict)
     assert store.complete(lease, "cs_1001", 1100, 3600) is .Ok(())
     // A retry now replays the recorded result.
-    let replay = store.begin(key, fp, 1101, 3600)
+    let replay = store.begin("tenant_1", key, fp, 1101, 3600)
     assert replay is .Ok(.Replay("cs_1001"))
-    assert store.begin(key, other, 1101, 3600) is .Ok(.Conflict)
+    assert store.begin("tenant_1", key, other, 1101, 3600) is .Ok(.Conflict)
     // Completing again with the same lease and result inside
     // retention is harmless; a different result is refused.
     assert store.complete(lease, "cs_1001", 1102, 3600) is .Ok(())
@@ -398,7 +481,7 @@ test "idempotency store release completed retention and prune" {
     let store = test_store()
     let key = "refund_order-1001"
     let fp = fingerprint_text("refund order-1001")
-    let first = store.begin(key, fp, 1000, 60)
+    let first = store.begin("tenant_1", key, fp, 1000, 60)
     assert first is .Ok(.Started(_))
     let lease = lease_from(first)
     assert store.release(lease, 1001) is .Ok(())
@@ -406,7 +489,7 @@ test "idempotency store release completed retention and prune" {
     // The released lease is dead, and the next claim fences higher.
     assert store.complete(lease, "ref_1", 1002, 60) is .Err(_)
     assert store.release(lease, 1002) is .Err(_)
-    let second = store.begin(key, fp, 1003, 60)
+    let second = store.begin("tenant_1", key, fp, 1003, 60)
     assert second is .Ok(.Started(_))
     let lease2 = lease_from(second)
     assert lease2.fencing_token > lease.fencing_token
@@ -415,19 +498,20 @@ test "idempotency store release completed retention and prune" {
     // Completed records cannot be released or renewed.
     assert store.release(lease2, 1011) is .Err(_)
     assert store.renew(lease2, 1011, 60) is .Err(_)
-    assert store.begin(key, fp, 1069, 60) is .Ok(.Replay("ref_1"))
+    assert store.begin("tenant_1", key, fp, 1069, 60) is .Ok(.Replay("ref_1"))
     // Retention ends at 1070; only then may the key start afresh.
     assert store.prune(1069) == 0
     assert store.prune(1070) == 1
     assert store.len() == 0
-    let third = store.begin(key, fp, 1071, 60)
+    let third = store.begin("tenant_1", key, fp, 1071, 60)
     assert third is .Ok(.Started(_))
     assert lease_from(third).fencing_token > lease2.fencing_token
-    assert store.begin("short", fp, 1000, 60) is .Err(_)
-    assert store.begin(key, "", 1000, 60) is .Err(_)
-    assert store.begin(key, fp, 1000, 0) is .Err(_)
-    assert store.begin(key, fp, -1, 60) is .Err(_)
+    assert store.begin("tenant_1", "short", fp, 1000, 60) is .Err(_)
+    assert store.begin("tenant_1", key, "", 1000, 60) is .Err(_)
+    assert store.begin("tenant_1", key, fp, 1000, 0) is .Err(_)
+    assert store.begin("tenant_1", key, fp, -1, 60) is .Err(_)
     let ghost = IdempotencyLease {
+        principal: "tenant_1",
         key: "never_claimed_key",
         fingerprint: fp,
         fencing_token: 1,
@@ -443,7 +527,7 @@ test "idempotency fencing rejects foreign and forged leases" {
     let store = test_store()
     let key = "checkout_order-2002"
     let fp = fingerprint_fields(["checkout", "order-2002"])
-    let lease = lease_from(store.begin(key, fp, 1000, 3600))
+    let lease = lease_from(store.begin("tenant_1", key, fp, 1000, 3600))
     // Wrong token.
     let forged = lease.clone()
     forged.token = "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
@@ -468,16 +552,16 @@ test "idempotency fencing rejects foreign and forged leases" {
         .Ok(v) => v,
         .Err(_) => test_store(),
     }
-    let foreign = lease_from(other_store.begin(key, fp, 1000, 3600))
+    let foreign = lease_from(other_store.begin("tenant_1", key, fp, 1000, 3600))
     assert foreign.fencing_token == lease.fencing_token
     assert foreign.token != lease.token
     assert store.complete(foreign, "cs_evil", 1001, 3600) is .Err(_)
     assert store.release(foreign, 1001) is .Err(_)
     // None of the attacks disturbed the claim, and the forged
     // result was never recorded for the real owner to replay.
-    assert store.begin(key, fp, 1002, 3600) is .Ok(.InProgress)
+    assert store.begin("tenant_1", key, fp, 1002, 3600) is .Ok(.InProgress)
     assert store.complete(lease, "cs_2002", 1003, 3600) is .Ok(())
-    assert store.begin(key, fp, 1004, 3600) is .Ok(.Replay("cs_2002"))
+    assert store.begin("tenant_1", key, fp, 1004, 3600) is .Ok(.Replay("cs_2002"))
     // Even after completion, a foreign lease cannot confirm or
     // replace the result.
     assert store.complete(forged, "cs_2002", 1005, 3600) is .Err(_)
@@ -488,15 +572,15 @@ test "idempotency in-progress claim is never taken over silently" {
     let store = test_store()
     let key = "refund_order-3003"
     let fp = fingerprint_text("refund order-3003")
-    let lease = lease_from(store.begin(key, fp, 1000, 60))
+    let lease = lease_from(store.begin("tenant_1", key, fp, 1000, 60))
     // Lease deadline is 1060. Before it, force expiry refuses.
-    assert store.force_expire_claim(key, 1059) is .Err(_)
+    assert store.force_expire_claim("tenant_1", key, 1059) is .Err(_)
     // Past the deadline the claim still blocks duplicates: no
     // silent takeover, no prune, and the stale holder can no
     // longer complete, renew, or release.
-    assert store.begin(key, fp, 5000, 60) is .Ok(.InProgress)
+    assert store.begin("tenant_1", key, fp, 5000, 60) is .Ok(.InProgress)
     let other = fingerprint_text("refund order-9999")
-    assert store.begin(key, other, 5000, 60) is .Ok(.Conflict)
+    assert store.begin("tenant_1", key, other, 5000, 60) is .Ok(.Conflict)
     assert store.prune(5000) == 0
     assert store.len() == 1
     assert store.complete(lease, "ref_late", 5000, 60) is .Err(_)
@@ -509,25 +593,25 @@ test "idempotency in-progress claim is never taken over silently" {
     // Explicit recovery after provider verification frees the
     // key under a higher fencing token; the stale lease stays
     // fenced out of the new claim.
-    assert store.force_expire_claim(key, 5000) is .Ok(true)
-    assert store.force_expire_claim(key, 5000) is .Ok(false)
-    let next = lease_from(store.begin(key, fp, 5001, 60))
+    assert store.force_expire_claim("tenant_1", key, 5000) is .Ok(true)
+    assert store.force_expire_claim("tenant_1", key, 5000) is .Ok(false)
+    let next = lease_from(store.begin("tenant_1", key, fp, 5001, 60))
     assert next.fencing_token > lease.fencing_token
     assert store.complete(lease, "ref_stale", 5002, 60) is .Err(_)
     assert store.release(lease, 5002) is .Err(_)
     assert store.renew(lease, 5002, 60) is .Err(_)
     assert store.complete(next, "ref_3003", 5003, 3600) is .Ok(())
-    assert store.begin(key, fp, 5004, 60) is .Ok(.Replay("ref_3003"))
+    assert store.begin("tenant_1", key, fp, 5004, 60) is .Ok(.Replay("ref_3003"))
     // Force expiry never touches a completed record.
-    assert store.force_expire_claim(key, 9999) is .Ok(false)
-    assert store.begin(key, fp, 5005, 60) is .Ok(.Replay("ref_3003"))
+    assert store.force_expire_claim("tenant_1", key, 9999) is .Ok(false)
+    assert store.begin("tenant_1", key, fp, 5005, 60) is .Ok(.Replay("ref_3003"))
 }
 
 test "idempotency renew extends the lease deadline" {
     let store = test_store()
     let key = "checkout_order-4004"
     let fp = fingerprint_fields(["checkout", "order-4004"])
-    let lease = lease_from(store.begin(key, fp, 1000, 60))
+    let lease = lease_from(store.begin("tenant_1", key, fp, 1000, 60))
     assert lease.lease_expires_at == 1060
     let renewed = match store.renew(lease, 1050, 60) {
         .Ok(v) => v,
@@ -547,9 +631,9 @@ test "idempotency renew extends the lease deadline" {
     assert again.lease_expires_at == 1110
     // Past the original deadline the renewed claim still owns
     // the key and can complete.
-    assert store.begin(key, fp, 1061, 60) is .Ok(.InProgress)
+    assert store.begin("tenant_1", key, fp, 1061, 60) is .Ok(.InProgress)
     assert store.complete(again, "cs_4004", 1109, 3600) is .Ok(())
-    assert store.begin(key, fp, 1110, 60) is .Ok(.Replay("cs_4004"))
+    assert store.begin("tenant_1", key, fp, 1110, 60) is .Ok(.Replay("cs_4004"))
 }
 
 test "webhook sign and verify round trip" {
@@ -663,17 +747,329 @@ test "webhook event parsing" {
     assert parse_webhook_event("{\"id\":\"evt 1\",\"type\":\"x\"}") is .Err(_)
 }
 
-test "event store detects duplicate deliveries" {
-    let store = EventStore.new()
-    assert store.check_and_mark("evt_1", 1000, 86400) is .Ok(true)
-    assert store.check_and_mark("evt_1", 1001, 86400) is .Ok(false)
-    assert store.check_and_mark("evt_2", 1001, 86400) is .Ok(true)
+test "event store two-phase claim complete release" {
+    let store = test_event_store()
+    let event = make_event("evt_1", "{\"id\":\"evt_1\",\"n\":1}")
+    // First delivery claims; a concurrent redelivery of the same
+    // event does not get a second claim.
+    let first = store.claim("tenant_1", event, 1000, 60)
+    assert first is .Ok(.Claimed(_))
+    let claim = claim_from(first)
+    assert claim.principal == "tenant_1"
+    assert claim.event_id == "evt_1"
+    assert claim.lease_expires_at == 1060
+    assert store.claim("tenant_1", event, 1001, 60) is .Ok(.InProgress)
+    // Handler fails and releases: the redelivery is accepted
+    // again instead of being swallowed as a duplicate, under a
+    // higher fencing token, and the released claim is dead.
+    assert store.release(claim, 1002) is .Ok(())
+    assert store.len() == 0
+    assert store.complete(claim, 1003, 86400) is .Err(_)
+    let second = store.claim("tenant_1", event, 1003, 60)
+    assert second is .Ok(.Claimed(_))
+    let claim2 = claim_from(second)
+    assert claim2.fencing_token > claim.fencing_token
+    assert claim2.token != claim.token
+    assert store.complete(claim, 1004, 86400) is .Err(_)
+    // Handler succeeds and completes: redelivery is a duplicate.
+    assert store.complete(claim2, 1010, 86400) is .Ok(())
+    assert store.complete(claim2, 1011, 86400) is .Ok(())
+    assert store.claim("tenant_1", event, 1012, 60) is .Ok(.Duplicate)
+    assert store.release(claim2, 1012) is .Err(_)
+    assert store.renew(claim2, 1012, 60) is .Err(_)
+    // A different event is independent.
+    let other = make_event("evt_2", "{\"id\":\"evt_2\"}")
+    assert store.claim("tenant_1", other, 1012, 60) is .Ok(.Claimed(_))
     assert store.len() == 2
-    // After retention the id may be seen again.
-    assert store.check_and_mark("evt_1", 1000 + 86400, 86400) is .Ok(true)
-    assert store.prune(1000 + 86400 + 1) == 1
-    assert store.check_and_mark("bad id", 1000, 60) is .Err(_)
-    assert store.check_and_mark("evt_3", 1000, 0) is .Err(_)
+    // After retention the completed id may be seen again.
+    assert store.claim("tenant_1", event, 1010 + 86400, 60)
+        is .Ok(.Claimed(_))
+    assert store.prune(1010 + 86400 + 1) == 0
+    // Validation.
+    assert EventStore.new("short") is .Err(_)
+    assert store.claim("bad principal", event, 1000, 60) is .Err(_)
+    assert store.claim("tenant_1", event, 1000, 0) is .Err(_)
+    assert store.claim("tenant_1", event, -1, 60) is .Err(_)
+}
+
+test "event store crash takeover renew and fencing" {
+    let store = test_event_store()
+    let event = make_event("evt_9", "{\"id\":\"evt_9\"}")
+    let claim = claim_from(store.claim("tenant_1", event, 1000, 60))
+    // Forged and foreign claims cannot complete, release, renew.
+    let forged = claim.clone()
+    forged.token = "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+    assert store.complete(forged, 1001, 3600) is .Err(_)
+    assert store.release(forged, 1001) is .Err(_)
+    assert store.renew(forged, 1001, 60) is .Err(_)
+    let wrong_principal = claim.clone()
+    wrong_principal.principal = "tenant_2"
+    assert store.complete(wrong_principal, 1001, 3600) is .Err(_)
+    // Renew extends the lease; a shorter heartbeat never shortens.
+    let renewed = match store.renew(claim, 1050, 60) {
+        .Ok(v) => v,
+        .Err(m) => {
+            assert m == ""
+            claim.clone()
+        }
+    }
+    assert renewed.lease_expires_at == 1110
+    assert store.claim("tenant_1", event, 1061, 60) is .Ok(.InProgress)
+    // Handler crashes: past the lease the stale holder can no
+    // longer complete/release/renew, and a redelivery takes over
+    // under a higher fencing token.
+    assert store.complete(renewed, 1110, 3600) is .Err(_)
+    assert store.release(renewed, 1110) is .Err(_)
+    assert store.renew(renewed, 1110, 60) is .Err(_)
+    let takeover = claim_from(store.claim("tenant_1", event, 1110, 60))
+    assert takeover.fencing_token > claim.fencing_token
+    assert store.complete(renewed, 1111, 3600) is .Err(_)
+    assert store.release(renewed, 1111) is .Err(_)
+    assert store.complete(takeover, 1112, 3600) is .Ok(())
+    assert store.claim("tenant_1", event, 1113, 60) is .Ok(.Duplicate)
+    assert store.prune(1112 + 3600) == 1
+    assert store.len() == 0
+}
+
+test "event store payload mismatch alarms and principal isolation" {
+    let store = test_event_store()
+    let event = make_event("evt_5", "{\"id\":\"evt_5\",\"amount\":100}")
+    let changed = make_event("evt_5", "{\"id\":\"evt_5\",\"amount\":999}")
+    let claim = claim_from(store.claim("tenant_1", event, 1000, 60))
+    // Same id, different payload: an error while claimed, after
+    // completion, and even after the claim lease expires --
+    // never a silent duplicate or takeover.
+    assert store.claim("tenant_1", changed, 1001, 60) is .Err(_)
+    assert store.complete(claim, 1002, 3600) is .Ok(())
+    assert store.claim("tenant_1", changed, 1003, 60) is .Err(_)
+    let crashed = make_event("evt_6", "{\"id\":\"evt_6\",\"amount\":1}")
+    let crashed_changed = make_event(
+        "evt_6", "{\"id\":\"evt_6\",\"amount\":2}",
+    )
+    assert store.claim("tenant_1", crashed, 1000, 60) is .Ok(.Claimed(_))
+    assert store.claim("tenant_1", crashed_changed, 5000, 60) is .Err(_)
+    assert store.claim("tenant_1", crashed, 5000, 60) is .Ok(.Claimed(_))
+    // Same event id under another principal is independent, and
+    // its payload is not compared against tenant_1's record.
+    assert store.claim("tenant_2", changed, 1004, 60) is .Ok(.Claimed(_))
+    assert store.lookup("tenant_1", "evt_5") is .Some(_)
+    assert store.lookup("tenant_2", "evt_5") is .Some(_)
+    assert store.lookup("tenant_3", "evt_5") is .None
+    assert EventClaimDecision.name(.Duplicate) == "duplicate"
+}
+
+test "checkout fingerprint covers metadata expiry and session id" {
+    let meta_a = Map.new<str, str>()
+    meta_a.insert("order_ref", "order-1001")
+    meta_a.insert("channel", "web")
+    let meta_reordered = Map.new<str, str>()
+    meta_reordered.insert("channel", "web")
+    meta_reordered.insert("order_ref", "order-1001")
+    let meta_changed = Map.new<str, str>()
+    meta_changed.insert("order_ref", "order-9999")
+    meta_changed.insert("channel", "web")
+    let base = session_with("cs_1001", 2800, meta_a)
+    // Metadata insertion order does not change the fingerprint.
+    assert checkout_fingerprint(base)
+        == checkout_fingerprint(session_with("cs_1001", 2800, meta_reordered))
+    // Different metadata, expiry, or session id: a different
+    // request, so the same key must conflict instead of replay.
+    assert checkout_fingerprint(base)
+        != checkout_fingerprint(session_with("cs_1001", 2800, meta_changed))
+    assert checkout_fingerprint(base)
+        != checkout_fingerprint(session_with("cs_1001", 2800, Map.new<str, str>()))
+    assert checkout_fingerprint(base)
+        != checkout_fingerprint(session_with("cs_1001", 4600, meta_a))
+    assert checkout_fingerprint(base)
+        != checkout_fingerprint(session_with("cs_2002", 2800, meta_a))
+    // End to end: same key, metadata-only difference -> Conflict.
+    let store = test_store()
+    let key = "checkout_order-1001"
+    let lease = lease_from(store.begin(
+        "tenant_1", key, checkout_fingerprint(base), 1000, 3600,
+    ))
+    assert store.complete(lease, "cs_1001", 1001, 3600) is .Ok(())
+    assert store.begin(
+        "tenant_1", key,
+        checkout_fingerprint(session_with("cs_1001", 2800, meta_changed)),
+        1002, 3600,
+    ) is .Ok(.Conflict)
+}
+
+test "idempotency principal namespaces keys and store" {
+    // Derivation: same fields, different principal -> different key.
+    let a = derive_idempotency_key("tenant_1", "checkout", ["order-1001"])
+    let b = derive_idempotency_key("tenant_2", "checkout", ["order-1001"])
+    let a2 = derive_idempotency_key("tenant_1", "checkout", ["order-1001"])
+    assert match (a, b) { (.Ok(x), .Ok(y)) => x != y, _ => false }
+    assert match (a, a2) { (.Ok(x), .Ok(y)) => x == y, _ => false }
+    assert derive_idempotency_key("", "checkout", ["x"]) is .Err(_)
+    assert derive_idempotency_key("bad principal", "checkout", ["x"]) is .Err(_)
+    // Store: the same key and fingerprint under two principals
+    // are two independent claims; neither replays or blocks the
+    // other, and a lease cannot act across principals.
+    let store = test_store()
+    let key = "checkout_shared-key"
+    let fp = fingerprint_fields(["checkout", "order-1001"])
+    let lease1 = lease_from(store.begin("tenant_1", key, fp, 1000, 3600))
+    let second = store.begin("tenant_2", key, fp, 1000, 3600)
+    assert second is .Ok(.Started(_))
+    let lease2 = lease_from(second)
+    assert lease1.principal == "tenant_1"
+    assert lease2.principal == "tenant_2"
+    assert lease1.token != lease2.token
+    assert store.complete(lease1, "cs_tenant1", 1001, 3600) is .Ok(())
+    assert store.begin("tenant_1", key, fp, 1002, 3600)
+        is .Ok(.Replay("cs_tenant1"))
+    assert store.begin("tenant_2", key, fp, 1002, 3600) is .Ok(.InProgress)
+    let crossed = lease2.clone()
+    crossed.principal = "tenant_1"
+    assert store.complete(crossed, "cs_evil", 1003, 3600) is .Err(_)
+    assert store.release(crossed, 1003) is .Err(_)
+    assert store.complete(lease2, "cs_tenant2", 1004, 3600) is .Ok(())
+    assert store.begin("tenant_2", key, fp, 1005, 3600)
+        is .Ok(.Replay("cs_tenant2"))
+    assert store.lookup("tenant_1", key) is .Some(_)
+    assert store.lookup("tenant_3", key) is .None
+    assert store.begin("bad principal", key, fp, 1000, 60) is .Err(_)
+    assert store.force_expire_claim("bad principal", key, 1000) is .Err(_)
+    assert store.len() == 2
+}
+
+test "loopback url host is parsed not prefix matched" {
+    let bad: Vec<str> = [
+        "http://localhost.evil.example/success",
+        "http://localhost@evil.example/success",
+        "http://127.0.0.1.evil.example/success",
+        "http://127.0.0.1@evil.example/success",
+        "http://[::1].evil.example/success",
+        "http://[::1]@evil.example/success",
+        "http://localhost:0/success",
+        "http://localhost:99999/success",
+        "http://localhost:abc/success",
+        "http://localhost:/success",
+        "http://localhost:03000/success",
+        "https://shop.example.com@evil.example/success",
+        "https:///success",
+        "https://?success",
+        "https://shop..example.com/success",
+        "https://-shop.example.com/success",
+        "https://shop.example.com:99999/success",
+        "https://shop.example.com\\@evil.example/success",
+        "http://evil.example/success",
+        "https://[evil]/success",
+        "https://[]/success",
+    ]
+    for url in bad {
+        assert !url_accepted(url)
+    }
+    let good: Vec<str> = [
+        "http://localhost:3000/success",
+        "http://localhost/success",
+        "http://127.0.0.1:3000/cancel",
+        "http://127.0.0.1/cancel",
+        "http://[::1]:8080/success",
+        "http://[::1]/success",
+        "https://shop.example.com/success",
+        "https://shop.example.com:8443/success?next=/orders",
+        "http://LOCALHOST:3000/success",
+        "https://[2001:db8::1]/success",
+    ]
+    for url in good {
+        assert url_accepted(url)
+    }
+}
+
+test "webhook payload cap created required and freshness" {
+    let secret = "whsec_test_secret_0123456789"
+    // Oversized payload is refused before HMAC, in verify and sign.
+    let big = Vec.new<u8>()
+    let i: u64 = 0
+    loop {
+        if i > MAX_WEBHOOK_PAYLOAD_BYTES { break }
+        big.push(65)
+        i = i + 1
+    }
+    assert big.len() == MAX_WEBHOOK_PAYLOAD_BYTES + 1
+    let header = match sign_webhook(secret, 1000, "{}") {
+        .Ok(v) => v,
+        .Err(_) => "",
+    }
+    assert err_of(verify_webhook_bytes(
+        bytes_of(secret), header, big, 1000, 300,
+    )) == "webhook payload is too large"
+    assert sign_webhook_bytes(bytes_of(secret), 1000, big) is .Err(_)
+    // Exactly at the cap still verifies.
+    let exact = Vec.new<u8>()
+    let j: u64 = 0
+    loop {
+        if j >= MAX_WEBHOOK_PAYLOAD_BYTES { break }
+        exact.push(66)
+        j = j + 1
+    }
+    let exact_header = match sign_webhook_bytes(bytes_of(secret), 1000, exact) {
+        .Ok(v) => v,
+        .Err(_) => "",
+    }
+    assert verify_webhook_bytes(
+        bytes_of(secret), exact_header, exact, 1000, 300,
+    ) is .Ok(1000)
+    // created is required and must be a positive integer; both
+    // spellings present must agree.
+    assert parse_webhook_event(
+        "{\"id\":\"evt_1\",\"type\":\"x\"}",
+    ) is .Err(_)
+    assert parse_webhook_event(
+        "{\"id\":\"evt_1\",\"type\":\"x\",\"created\":0}",
+    ) is .Err(_)
+    assert parse_webhook_event(
+        "{\"id\":\"evt_1\",\"type\":\"x\",\"created\":-5}",
+    ) is .Err(_)
+    assert parse_webhook_event(
+        "{\"id\":\"evt_1\",\"type\":\"x\",\"created\":100,\"created_at\":101}",
+    ) is .Err(_)
+    assert parse_webhook_event(
+        "{\"id\":\"evt_1\",\"type\":\"x\",\"created\":100,\"created_at\":100}",
+    ) is .Ok(_)
+    assert WebhookEvent.new("evt_1", "x", 0, "{}") is .Err(_)
+    // Freshness: an old event re-signed at delivery time is
+    // refused outside the caller's age window, as is a
+    // future-dated event.
+    let payload = "{\"id\":\"evt_1\",\"type\":\"x\",\"created\":1000}"
+    assert parse_verified_webhook_event(payload, 1300, 3600) is .Ok(_)
+    assert parse_verified_webhook_event(payload, 1000 + 86400, 3600)
+        is .Err(_)
+    assert parse_verified_webhook_event(payload, 100, 300) is .Err(_)
+    let event = make_event("evt_1", payload)
+    assert event_created_freshness(event, 1300, 3600) is .Ok(300)
+    assert event_created_freshness(event, 1300, -1) is .Err(_)
+    assert event_created_freshness(event, -1, 3600) is .Err(_)
+}
+
+test "webhook errors are generic and timestamp canonical" {
+    let secret = "whsec_test_secret_0123456789"
+    let payload = "{\"id\":\"evt_1\"}"
+    let header = match sign_webhook(secret, 1000, payload) {
+        .Ok(v) => v,
+        .Err(_) => "",
+    }
+    let forged = "t=1000,v1=0000000000000000000000000000000000000000000000000000000000000000"
+    // Stale with a good signature, fresh with a bad signature,
+    // and stale with a bad signature are indistinguishable.
+    let stale_good = err_of(verify_webhook(secret, header, payload, 2000, 300))
+    let fresh_bad = err_of(verify_webhook(secret, forged, payload, 1000, 300))
+    let stale_bad = err_of(verify_webhook(secret, forged, payload, 2000, 300))
+    assert stale_good == "webhook verification failed"
+    assert fresh_bad == stale_good
+    assert stale_bad == stale_good
+    // Leading-zero timestamps are refused explicitly, even when
+    // the signature is valid for the canonical form.
+    let sig_part = header[7..header.len()]
+    assert parse_webhook_header("t=001000,${sig_part}") is .Err(_)
+    assert verify_webhook(
+        secret, "t=001000,${sig_part}", payload, 1000, 300,
+    ) is .Err(_)
+    assert parse_webhook_header("t=0,v1=abcd") is .Ok(_)
 }
 
 test "refund model lifecycle" {
@@ -713,8 +1109,8 @@ test "refund ledger caps cumulative refunds at the capture" {
     let ledger = match RefundLedger.new("pay_1001", usd(2999)) {
         .Ok(v) => v,
         .Err(_) => RefundLedger {
-            payment_ref: "pay_bad",
-            captured: usd(2999),
+            payment: "pay_bad",
+            captured_amount: usd(2999),
             refunds: Vec.new<Refund>(),
         },
     }
@@ -756,8 +1152,8 @@ test "refund ledger releases failed refunds and guards identity" {
     let ledger = match RefundLedger.new("pay_1001", usd(1000)) {
         .Ok(v) => v,
         .Err(_) => RefundLedger {
-            payment_ref: "pay_bad",
-            captured: usd(1000),
+            payment: "pay_bad",
+            captured_amount: usd(1000),
             refunds: Vec.new<Refund>(),
         },
     }
@@ -892,4 +1288,2432 @@ test "refund replay survives settlement and a consumed capture" {
     let new_key = make_refund("ref_2", 1000, "", 2002, "refund_failed_key_2")
     assert ledger2.add(new_key) is .Ok(.Added(_))
     assert ledger2.reserved_total().minor == 1000
+}
+
+test "differential refund replay precedes status and id checks" {
+    let ledger = make_ledger(1000)
+    assert ledger.payment_ref() == "pay_1001"
+    assert ledger.captured().minor == 1000
+    assert ledger.captured().currency == "USD"
+    assert ledger.add(make_refund("ref_a", 100, "x", 1000, "refund_key_aaa")) is .Ok(.Added(_))
+    assert ledger.add(make_refund("ref_b", 200, "y", 1000, "refund_key_bbb")) is .Ok(.Added(_))
+    assert ledger.settle("ref_b", .Succeeded) is .Ok(())
+    // A retry rebuilt from the settled record carries the settled
+    // status; it must replay, not error into a new-key refund.
+    let retry = make_refund("ref_b2", 200, "y", 1001, "refund_key_bbb")
+    retry.status = .Succeeded
+    let replayed = ledger.add(retry)
+    assert replayed is .Ok(.Replay(_))
+    match replayed {
+        .Ok(outcome) => assert outcome.refund().id == "ref_b",
+        .Err(m) => assert m == "",
+    }
+    // A retry whose id collides with an earlier, different refund
+    // still replays by key; nothing extra is reserved either way.
+    let retry2 = make_refund("ref_a", 200, "y", 1001, "refund_key_bbb")
+    assert ledger.add(retry2) is .Ok(.Replay(_))
+    assert ledger.reserved_total().minor == 300
+    assert ledger.refunds().len() == 2
+    // Same key, different fingerprint is still a conflict even
+    // when the copy carries a settled status.
+    let conflict = make_refund("ref_b3", 201, "y", 1001, "refund_key_bbb")
+    conflict.status = .Succeeded
+    assert ledger.add(conflict) is .Err(_)
+    // Duplicate settlement webhook: same outcome is a no-op, a
+    // different outcome is refused, totals never move twice.
+    assert ledger.settle("ref_b", .Succeeded) is .Ok(())
+    assert ledger.settle("ref_b", .Failed) is .Err(_)
+    assert ledger.refunded_total().minor == 200
+    // Currency is stored normalized, not as the caller spelled it.
+    let sloppy = match Refund.new(
+        "ref_c", "pay_1001",
+        Money { minor: 50, currency: " usd " }, " z ", 1000,
+        "refund_key_ccc",
+    ) {
+        .Ok(v) => v,
+        .Err(m) => {
+            assert m == ""
+            make_refund("ref_c", 50, "z", 1000, "refund_key_ccc")
+        }
+    }
+    assert sloppy.amount.currency == "USD"
+    assert ledger.add(sloppy) is .Ok(.Added(_))
+    match ledger.refund_by_id("ref_c") {
+        .Some(r) => assert r.amount.currency == "USD" && r.reason == "z",
+        .None => assert false,
+    }
+}
+
+test "differential tampered checkout session cannot transition" {
+    let cheap = sample_session()
+    cheap.amount_total = usd(1)
+    assert cheap.complete(1500, "pay_x") is .Err(_)
+    assert cheap.status is .Open
+    let stretched = sample_session()
+    stretched.expires_at = 999999999
+    assert stretched.complete(500000, "pay_x") is .Err(_)
+    assert stretched.expire(500000) is .Err(_)
+    let early = sample_session()
+    assert early.complete(0, "pay_x") is .Err(_)
+    assert early.complete(999, "pay_x") is .Err(_)
+    assert early.complete(1500, "pay_x") is .Ok(())
+    // Forged terminal state without a payment reference, and an
+    // open session already carrying one, are both invalid.
+    let forged = sample_session()
+    forged.status = .Complete
+    assert !forged.validate().is_empty()
+    let carrying = sample_session()
+    carrying.payment_ref = "pay_x"
+    assert !carrying.validate().is_empty()
+    assert carrying.cancel() is .Err(_)
+}
+
+test "differential clock rollback and stale event claim refused" {
+    let store = test_store()
+    let lease = lease_from(store.begin("cust_1", "key_rollback1", "fp1", 10000, 3600))
+    assert store.complete(lease, "res_1", 0, 86400) is .Err(_)
+    assert store.renew(lease, 0, 2592000) is .Err(_)
+    assert store.release(lease, 0) is .Err(_)
+    assert store.complete(lease, "res_1", 10001, 86400) is .Ok(())
+    let events = test_event_store()
+    let event = make_event("evt_rb", "{\"id\":\"evt_rb\"}")
+    let claim = claim_from(events.claim("acct_1", event, 10000, 3600))
+    assert events.complete(claim, 0, 86400) is .Err(_)
+    assert events.renew(claim, 0, 2592000) is .Err(_)
+    assert events.release(claim, 0) is .Err(_)
+    assert events.complete(claim, 10001, 86400) is .Ok(())
+    // Negative now cannot verify even a signature at timestamp 0.
+    let secret = "webhook-secret-0123456789"
+    let header = match sign_webhook(secret, 0, "{}") {
+        .Ok(v) => v,
+        .Err(m) => {
+            assert m == ""
+            ""
+        }
+    }
+    assert verify_webhook(secret, header, "{}", -100, 3600) is .Err(_)
+    // An ancient or far-future event cannot be newly claimed,
+    // even with no completed record to answer Duplicate.
+    let stale = test_event_store()
+    let old = make_event("evt_old", "{\"id\":\"evt_old\"}")
+    assert stale.claim("acct_1", old, 1000 + 2592001, 60) is .Err(_)
+    let future = match WebhookEvent.new(
+        "evt_future", "refund.succeeded", 100000, "{}",
+    ) {
+        .Ok(v) => v,
+        .Err(m) => {
+            assert m == ""
+            old
+        }
+    }
+    assert stale.claim("acct_1", future, 1000, 60) is .Err(_)
+    // But a completed event inside retention still answers
+    // Duplicate after the claim-age window has passed.
+    let kept = test_event_store()
+    let kept_claim = claim_from(kept.claim("acct_1", old, 2000, 60))
+    assert kept.complete(kept_claim, 2001, 2592000) is .Ok(())
+    assert kept.claim("acct_1", old, 2593500, 60) is .Ok(.Duplicate)
+}
+
+test "differential invalid currency money never compares equal" {
+    let a = Money { minor: 100, currency: "US" }
+    let b = Money { minor: 100, currency: "EU" }
+    assert !a.eq(b)
+    assert !a.eq(a)
+    assert a.add(b) is .Err(_)
+    assert a.sub(b) is .Err(_)
+    assert a.compare(b) is .Err(_)
+    assert a.neg() is .Err(_)
+    assert a.mul_int(2) is .Err(_)
+    assert a.mul_quantity(2) is .Err(_)
+    assert a.split(2) is .Err(_)
+    assert usd(100).eq(Money { minor: 100, currency: "usd" })
+}
+
+test "differential parse money sign appears once and minimum round trips" {
+    // A sign on both the code and the amount must not cancel
+    // into a positive amount.
+    assert parse_money("-USD -12.34") is .Err(_)
+    assert parse_money("-USD +12.34") is .Err(_)
+    assert match parse_money("-USD 12.34") {
+        .Ok(v) => v.minor == -1234, .Err(_) => false,
+    }
+    // The most negative value format can produce parses back in
+    // two-, zero-, and three-decimal currencies.
+    let min_minor = -9223372036854775807 - 1
+    for code in ["USD", "JPY", "KWD"] {
+        let m = Money { minor: min_minor, currency: code.clone() }
+        assert match parse_money(m.format()) {
+            .Ok(v) => v.minor == min_minor && v.currency == code,
+            .Err(_) => false,
+        }
+    }
+    assert parse_money("USD 92233720368547758.07") is .Ok(_)
+    assert parse_money("USD 92233720368547758.08") is .Err(_)
+    assert parse_money("-USD 92233720368547758.09") is .Err(_)
+    assert parse_money("JPY 9223372036854775808") is .Err(_)
+    assert parse_money("KWD 9223372036854775.808") is .Err(_)
+    // Absurdly long amount text is refused, not scanned.
+    let zeros = ""
+    let i: u64 = 0
+    loop {
+        if i >= 100 { break }
+        zeros = "${zeros}0"
+        i = i + 1
+    }
+    assert money_from_decimal("USD", "${zeros}1.00") is .Err(_)
+    assert parse_money("USD ${zeros}1.00") is .Err(_)
+    assert money_from_decimal("USD", "0001.00") is .Ok(_)
+}
+
+test "differential refund fingerprint invalid currencies do not collide" {
+    let a = Refund {
+        id: "ref_1", payment_ref: "pay_1",
+        amount: Money { minor: 100, currency: "US" },
+        reason: "x", status: .Pending, created_at: 1,
+        idempotency_key: "refund_key_1",
+    }
+    let b = Refund {
+        id: "ref_1", payment_ref: "pay_1",
+        amount: Money { minor: 100, currency: "EU" },
+        reason: "x", status: .Pending, created_at: 1,
+        idempotency_key: "refund_key_1",
+    }
+    assert refund_fingerprint(a) != refund_fingerprint(b)
+    // Valid codes still fingerprint case-insensitively, and the
+    // length-prefixed canonical form is unchanged.
+    let lower = make_refund("ref_2", 100, "x", 1, "refund_key_2")
+    let upper = Refund {
+        id: "ref_3", payment_ref: "pay_1001",
+        amount: Money { minor: 100, currency: "usd" },
+        reason: "x", status: .Pending, created_at: 2,
+        idempotency_key: "refund_key_3",
+    }
+    assert refund_fingerprint(lower) == refund_fingerprint(upper)
+    assert fingerprint_fields(["ab", "c"])
+        == "edff684daf2c727c92e3aed18740d3b1711579f5ff4022bd43fa2f464c007b53"
+    assert fingerprint_fields(["é", "x"]) != fingerprint_fields(["éx"])
+    assert fingerprint_fields(["1:a;", "b"])
+        != fingerprint_fields(["1", "a;b"])
+}
+
+test "differential event time checks answer instead of overflowing" {
+    // Hand-built undated event: freshness refuses, never traps
+    // subtracting i64 minimum.
+    let undated = WebhookEvent {
+        id: "evt_1", event_type: "x",
+        created_at: -9223372036854775807 - 1, payload: "{}",
+    }
+    assert event_created_freshness(undated, 9223372036854775807, 3600)
+        is .Err(_)
+    assert event_created_freshness(undated, 1000, 3600) is .Err(_)
+    // A claim time near i64 maximum with a short lease is
+    // admitted by the ttl check; the claim window must answer
+    // for it instead of trapping on now + skew.
+    let store = test_event_store()
+    let now = 9223372036854775807 - 10
+    let event = WebhookEvent {
+        id: "evt_max", event_type: "x", created_at: now, payload: "{}",
+    }
+    assert store.claim("tenant_1", event, now, 10) is .Ok(.Claimed(_))
+    let future = WebhookEvent {
+        id: "evt_future_max", event_type: "x",
+        created_at: 9223372036854775807, payload: "{}",
+    }
+    assert store.claim("tenant_1", future, 1000, 60) is .Err(_)
+}
+
+test "differential derive key needs identifying fields and key bounds hold" {
+    assert derive_idempotency_key("tenant_1", "checkout", Vec.new<str>())
+        is .Err(_)
+    assert derive_idempotency_key("tenant_1", "checkout", ["order-1"])
+        is .Ok(_)
+    assert !is_valid_idempotency_key("")
+    assert !is_valid_idempotency_key("1234567")
+    assert is_valid_idempotency_key("12345678")
+    let k255 = ""
+    let i: u64 = 0
+    loop {
+        if i >= 255 { break }
+        k255 = "${k255}a"
+        i = i + 1
+    }
+    assert is_valid_idempotency_key(k255)
+    assert !is_valid_idempotency_key("${k255}a")
+    // Principal/scope boundaries cannot be shifted.
+    let a = derive_idempotency_key("tenant_1", "checkout", ["order-1"])
+    let b = derive_idempotency_key("tenant_1checkout", "x", ["order-1"])
+    assert match (a, b) { (.Ok(x), .Ok(y)) => x != y, _ => false }
+}
+
+test "differential checkout line items are capped" {
+    let items = Vec.new<LineItem>()
+    let i: u64 = 0
+    loop {
+        if i >= MAX_CHECKOUT_LINE_ITEMS { break }
+        items.push(LineItem { name: "A", quantity: 1, unit_amount: usd(1) })
+        i = i + 1
+    }
+    assert match checkout_total(items) {
+        .Ok(v) => v.minor == 1000, .Err(_) => false,
+    }
+    items.push(LineItem { name: "A", quantity: 1, unit_amount: usd(1) })
+    assert checkout_total(items) is .Err(_)
+    assert CheckoutSession.new(
+        "cs_many", items, "",
+        "https://shop.example.com/success",
+        "https://shop.example.com/cancel",
+        1000, 2800, "", Map.new<str, str>(),
+    ) is .Err(_)
+}
+
+test "partial refunds settle in any order and split shares refund fully" {
+    let ledger = make_ledger(1000)
+    assert ledger.add(make_refund("ref_a", 333, "", 2000, "refund_part_a_key"))
+        is .Ok(.Added(_))
+    assert ledger.add(make_refund("ref_b", 333, "", 2001, "refund_part_b_key"))
+        is .Ok(.Added(_))
+    assert ledger.add(make_refund("ref_c", 334, "", 2002, "refund_part_c_key"))
+        is .Ok(.Added(_))
+    assert ledger.add(make_refund("ref_d", 1, "", 2003, "refund_part_d_key"))
+        is .Err(_)
+    // Out-of-order settlement: last settles first, a failure
+    // frees exactly its share, a later success cannot revive it.
+    assert ledger.settle("ref_c", .Succeeded) is .Ok(())
+    assert ledger.settle("ref_a", .Failed) is .Ok(())
+    assert ledger.refundable_amount().minor == 333
+    assert ledger.settle("ref_a", .Succeeded) is .Err(_)
+    assert ledger.settle("ref_b", .Succeeded) is .Ok(())
+    assert ledger.refunded_total().minor == 667
+    // Settling a refund the ledger has not seen is an error the
+    // caller retries after adding, never a silent record.
+    assert ledger.settle("ref_unknown", .Succeeded) is .Err(_)
+    // Split shares (remainder to the earliest) refund the whole
+    // capture exactly, in a zero-decimal currency too.
+    let jpy_ledger = match RefundLedger.new(
+        "pay_jpy", Money { minor: 100, currency: "JPY" },
+    ) {
+        .Ok(v) => v,
+        .Err(m) => {
+            assert m == ""
+            make_ledger(100)
+        }
+    }
+    let jpy_total = Money { minor: 100, currency: "JPY" }
+    let shares = match jpy_total.split(3) {
+        .Ok(v) => v,
+        .Err(_) => Vec.new<Money>(),
+    }
+    assert shares[0].minor == 34 && shares[1].minor == 33
+        && shares[2].minor == 33
+    let n: u64 = 0
+    loop {
+        if n >= shares.len() { break }
+        let refund = match Refund.new(
+            "ref_jpy_${n}", "pay_jpy", shares[n], "", 2000,
+            "refund_jpy_key_${n}",
+        ) {
+            .Ok(v) => v,
+            .Err(m) => {
+                assert m == ""
+                make_refund("ref_bad", 1, "", 2000, "refund_bad_key_9")
+            }
+        }
+        assert jpy_ledger.add(refund) is .Ok(.Added(_))
+        assert jpy_ledger.settle("ref_jpy_${n}", .Succeeded) is .Ok(())
+        n = n + 1
+    }
+    assert jpy_ledger.is_fully_refunded()
+    assert parse_money("JPY 100.5") is .Err(_)
+    assert parse_money("KWD 1.2345") is .Err(_)
+    assert currency_exponent("ISK") == 0
+    assert currency_exponent("XPF") == 0
+    assert currency_exponent("OMR") == 3
+}
+
+test "prune boundary keeps replay until retention ends" {
+    let store = test_store()
+    let fp = fingerprint_text("prune-boundary")
+    let lease = lease_from(store.begin(
+        "tenant_1", "prune_key_123", fp, 1000, 60,
+    ))
+    assert store.complete(lease, "res_1", 1010, 60) is .Ok(())
+    assert store.prune(-1) == 0
+    assert store.prune(1069) == 0
+    assert store.begin("tenant_1", "prune_key_123", fp, 1069, 60)
+        is .Ok(.Replay("res_1"))
+    assert store.prune(1070) == 1
+    // Only at/after retention may the key start afresh, and the
+    // new in-progress claim is then prune-proof however old.
+    assert store.begin("tenant_1", "prune_key_123", fp, 1070, 60)
+        is .Ok(.Started(_))
+    assert store.prune(999999) == 0
+    assert store.len() == 1
+}
+
+test "differential r3 currency exponent indexed units clf uyw uyi" {
+    // ISO 4217: CLF/UYW are four-decimal, UYI zero-decimal.
+    // Defaulting them to two decimals misstated amounts 100x
+    // and refused valid four-decimal text as extra precision.
+    assert currency_exponent("CLF") == 4
+    assert currency_exponent("UYW") == 4
+    assert currency_exponent("UYI") == 0
+    assert currency_exponent("clf") == 4
+    assert Money { minor: 12345, currency: "CLF" }.format()
+        == "CLF 1.2345"
+    assert Money { minor: 5, currency: "UYW" }.format()
+        == "UYW 0.0005"
+    assert Money { minor: 500, currency: "UYI" }.format()
+        == "UYI 500"
+    assert parse_money("CLF 1.2345") is .Ok(_)
+    assert match parse_money("CLF 1.2345") {
+        .Ok(v) => v.minor == 12345, .Err(_) => false,
+    }
+    assert parse_money("CLF 1.23456") is .Err(_)
+    assert parse_money("UYI 500.0") is .Err(_)
+    assert money_from_decimal("UYW", "0.0001") is .Ok(_)
+    // Round trip at the i64 extremes for a four-decimal code.
+    let low = Money { minor: -9223372036854775807 - 1, currency: "CLF" }
+    assert match parse_money(low.format()) {
+        .Ok(v) => v.minor == low.minor, .Err(_) => false,
+    }
+}
+
+test "differential r3 webhook secret error is not an oracle" {
+    let secret = "whsec_test_secret_0123456789"
+    let payload = "{\"id\":\"evt_1\"}"
+    let header = match sign_webhook(secret, 1000, payload) {
+        .Ok(v) => v, .Err(_) => "",
+    }
+    // A short (misconfigured) receiver secret answers exactly
+    // like a bad signature: no error-text oracle telling an
+    // unauthenticated sender the secret is brute-forceable.
+    let short = err_of(verify_webhook("short", header, payload, 1000, 300))
+    let empty = err_of(verify_webhook("", header, payload, 1000, 300))
+    let forged = "t=1000,v1=0000000000000000000000000000000000000000000000000000000000000000"
+    let bad = err_of(verify_webhook(secret, forged, payload, 1000, 300))
+    assert short == "webhook verification failed"
+    assert empty == short
+    assert bad == short
+    // Even a signature correctly computed under the short
+    // secret is refused: the length floor still applies.
+    let short_signed = match sign_webhook_bytes(
+        bytes_of("short"), 1000, bytes_of(payload),
+    ) {
+        .Ok(v) => v, .Err(_) => "",
+    }
+    assert short_signed == ""
+    assert verify_webhook("short", header, payload, 1000, 300) is .Err(_)
+    // Signing keeps the distinct error for the secret's owner.
+    assert sign_webhook("short", 1000, payload) is .Err(_)
+}
+
+test "differential r3 event freshness future side is skew capped" {
+    // A 30-day retry horizon must not accept an event dated
+    // far in the future as fresh: future-dating is clock skew,
+    // capped at MAX_EVENT_FUTURE_SKEW_SECONDS like claim.
+    let payload = "{\"id\":\"evt_1\",\"type\":\"x\",\"created\":100000}"
+    assert parse_verified_webhook_event(payload, 1000, 2592000)
+        is .Err(_)
+    let future = WebhookEvent {
+        id: "evt_1", event_type: "x",
+        created_at: 1000 + MAX_EVENT_FUTURE_SKEW_SECONDS + 1,
+        payload: payload.clone(),
+    }
+    assert event_created_freshness(future, 1000, 2592000) is .Err(_)
+    let skewed = WebhookEvent {
+        id: "evt_1", event_type: "x",
+        created_at: 1000 + MAX_EVENT_FUTURE_SKEW_SECONDS,
+        payload: payload.clone(),
+    }
+    assert event_created_freshness(skewed, 1000, 2592000)
+        is .Ok(-3600)
+    // A narrow age window still bounds the future side too.
+    let narrow = WebhookEvent {
+        id: "evt_1", event_type: "x", created_at: 1301,
+        payload: payload.clone(),
+    }
+    assert event_created_freshness(narrow, 1000, 300) is .Err(_)
+    // The age side keeps the caller's full window.
+    let old = WebhookEvent {
+        id: "evt_1", event_type: "x", created_at: 1000,
+        payload: payload.clone(),
+    }
+    assert event_created_freshness(old, 1000 + 2592000, 2592000)
+        is .Ok(2592000)
+}
+
+test "differential r3 checkout expiry boundary and cancel clock" {
+    // Lifetime boundary: exactly 30 days builds, one second
+    // more does not; complete/expire split at expires_at.
+    assert CheckoutSession.new(
+        "cs_a", sample_items(), "",
+        "https://shop.example.com/success",
+        "https://shop.example.com/cancel",
+        1000, 1000 + 2592000, "", Map.new<str, str>(),
+    ) is .Ok(_)
+    assert CheckoutSession.new(
+        "cs_b", sample_items(), "",
+        "https://shop.example.com/success",
+        "https://shop.example.com/cancel",
+        1000, 1000 + 2592001, "", Map.new<str, str>(),
+    ) is .Err(_)
+    let s = sample_session()
+    assert !s.is_expired_at(2799)
+    assert s.is_expired_at(2800)
+    let s2 = sample_session()
+    assert s2.complete(2799, "pay_1") is .Ok(())
+    let s3 = sample_session()
+    assert s3.complete(2800, "pay_1") is .Err(_)
+    assert s3.expire(2799) is .Err(_)
+    assert s3.expire(2800) is .Ok(())
+    // cancel_at carries the clock guards cancel() cannot:
+    // no cancel before creation, no cancel at/past expiry.
+    let future = match CheckoutSession.new(
+        "cs_f", sample_items(), "",
+        "https://shop.example.com/success",
+        "https://shop.example.com/cancel",
+        999999, 999999 + 1800, "", Map.new<str, str>(),
+    ) {
+        .Ok(v) => v, .Err(_) => sample_session(),
+    }
+    assert future.cancel_at(1000) is .Err(_)
+    assert future.cancel_at(999999) is .Ok(())
+    let stale = sample_session()
+    assert stale.cancel_at(2800) is .Err(_)
+    assert stale.expire(2800) is .Ok(())
+    let live = sample_session()
+    assert live.cancel_at(2799) is .Ok(())
+    // An invalid session is not "expired": the predicate
+    // agrees with the expire transition that would refuse it.
+    let bad = sample_session()
+    bad.expires_at = 500
+    assert !bad.is_expired_at(600)
+    assert bad.expire(600) is .Err(_)
+}
+
+test "differential r3 refund reason unicode controls and transition validate" {
+    // Bidi override, C1 control, line separator, and BOM in a
+    // reason are refused like ASCII controls: they display as
+    // different text than they contain, or break log lines.
+    assert Refund.new(
+        "ref_1", "pay_1001", usd(100), "ok\u{202e}evil",
+        1000, "refund_key_1",
+    ) is .Err(_)
+    assert Refund.new(
+        "ref_1", "pay_1001", usd(100), "ok\u{85}evil",
+        1000, "refund_key_1",
+    ) is .Err(_)
+    assert Refund.new(
+        "ref_1", "pay_1001", usd(100), "ok\u{2028}evil",
+        1000, "refund_key_1",
+    ) is .Err(_)
+    assert Refund.new(
+        "ref_1", "pay_1001", usd(100), "\u{feff}duplicate",
+        1000, "refund_key_1",
+    ) is .Err(_)
+    // Ordinary non-ASCII reason text still passes.
+    assert Refund.new(
+        "ref_1", "pay_1001", usd(100), "pengembalian café — rusak",
+        1000, "refund_key_1",
+    ) is .Ok(_)
+    // The same guard covers line item names and metadata.
+    assert LineItem.new("Pen\u{202e}evil", 1, usd(100)) is .Err(_)
+    let meta = Map.new<str, str>()
+    meta.insert("note", "ok\u{202e}evil")
+    assert CheckoutSession.new(
+        "cs_m", sample_items(), "",
+        "https://shop.example.com/success",
+        "https://shop.example.com/cancel",
+        1000, 2800, "", meta,
+    ) is .Err(_)
+    // Transitions re-validate: a hand-built invalid refund
+    // cannot settle just because its status says pending.
+    let bad = Refund {
+        id: "!!", payment_ref: "pay_1001", amount: usd(-500),
+        reason: "x\ny", status: .Pending, created_at: -1,
+        idempotency_key: "",
+    }
+    assert bad.mark_succeeded() is .Err(_)
+    assert bad.status is .Pending
+    let bad2 = Refund {
+        id: "ref_2", payment_ref: "pay_1001",
+        amount: Money { minor: 100, currency: "US" },
+        reason: "", status: .Pending, created_at: 0,
+        idempotency_key: "",
+    }
+    assert bad2.mark_failed() is .Err(_)
+    assert bad2.cancel() is .Err(_)
+    // A valid refund still settles through the ledger.
+    let ledger = make_ledger(1000)
+    assert ledger.add(make_refund(
+        "ref_ok", 100, "duplicate", 1000, "refund_ok_key_1",
+    )) is .Ok(.Added(_))
+    assert ledger.settle("ref_ok", .Succeeded) is .Ok(())
+}
+
+test "differential r3 prune reclaim fences stale lease and claim" {
+    // Idempotency: prune at the exact retention boundary, then
+    // a fresh claim under a higher fencing token; the stale
+    // lease from the pruned record cannot complete the new one.
+    let store = test_store()
+    let fp = fingerprint_text("prune-race")
+    let lease = lease_from(store.begin(
+        "tenant_1", "prune_race_key", fp, 1000, 60,
+    ))
+    assert store.complete(lease, "res_1", 1010, 60) is .Ok(())
+    assert store.prune(1069) == 0
+    assert store.begin("tenant_1", "prune_race_key", fp, 1069, 60)
+        is .Ok(.Replay("res_1"))
+    assert store.prune(1070) == 1
+    let lease2 = lease_from(store.begin(
+        "tenant_1", "prune_race_key", fp, 1070, 60,
+    ))
+    assert lease2.fencing_token > lease.fencing_token
+    assert store.complete(lease, "res_1", 1071, 60) is .Err(_)
+    assert store.release(lease, 1071) is .Err(_)
+    assert store.complete(lease2, "res_2", 1071, 60) is .Ok(())
+    // Events: same boundary, Duplicate until retention ends,
+    // then a fresh claim; the stale claim is fenced out.
+    let events = test_event_store()
+    let ev = make_event("evt_1", "{\"id\":\"evt_1\"}")
+    let claim = claim_from(events.claim("tenant_1", ev, 1000, 60))
+    assert events.complete(claim, 1010, 60) is .Ok(())
+    assert events.prune(1069) == 0
+    assert events.claim("tenant_1", ev, 1069, 60)
+        is .Ok(.Duplicate)
+    assert events.prune(1070) == 1
+    let claim2 = claim_from(events.claim("tenant_1", ev, 1070, 60))
+    assert claim2.fencing_token > claim.fencing_token
+    assert events.complete(claim, 1071, 60) is .Err(_)
+    assert events.release(claim, 1071) is .Err(_)
+    assert events.complete(claim2, 1071, 60) is .Ok(())
+    // In-progress records are prune-proof in both stores,
+    // however far the prune clock runs.
+    let busy = test_store()
+    assert busy.begin("tenant_1", "busy_key_12345", fp, 1000, 60)
+        is .Ok(.Started(_))
+    assert busy.prune(999999999) == 0
+    assert busy.len() == 1
+    let busy_events = test_event_store()
+    assert busy_events.claim("tenant_1", ev, 1000, 60)
+        is .Ok(.Claimed(_))
+    assert busy_events.prune(999999999) == 0
+    assert busy_events.len() == 1
+}
+
+test "differential r4 amount rounding is never half even or silent" {
+    // No rounding mode is offered: half-way values a provider
+    // might round half-even (or half-up) are refused, as is
+    // exact trailing-zero precision beyond the exponent. The
+    // caller rounds by the provider's rule before parsing.
+    assert parse_money("USD 1.005") is .Err(_)
+    assert parse_money("USD 1.015") is .Err(_)
+    assert parse_money("USD 2.675") is .Err(_)
+    assert parse_money("USD -1.005") is .Err(_)
+    assert parse_money("JPY 500.5") is .Err(_)
+    assert parse_money("KWD 1.2345") is .Err(_)
+    assert parse_money("USD 12.340") is .Err(_)
+    assert money_from_decimal("USD", "0.005") is .Err(_)
+    // Split does not round half-even either: the remainder goes
+    // one minor unit at a time to the earliest shares.
+    let shares = match usd(5).split(2) {
+        .Ok(v) => v, .Err(_) => Vec.new<Money>(),
+    }
+    assert shares[0].minor == 3 && shares[1].minor == 2
+    let negative = match usd(-5).split(2) {
+        .Ok(v) => v, .Err(_) => Vec.new<Money>(),
+    }
+    assert negative[0].minor == -3 && negative[1].minor == -2
+}
+
+test "differential r4 partial refund cumulative cannot overflow" {
+    // Partial refunds summing to the i64 maximum reserve
+    // exactly the capture; one more minor unit is refused, and
+    // the totals answer instead of wrapping.
+    let max: i64 = 9223372036854775807
+    let ledger = make_ledger(max)
+    assert ledger.add(make_refund(
+        "ref_big1", max - 1, "", 1000, "refund_big_key_1",
+    )) is .Ok(.Added(_))
+    assert ledger.add(make_refund(
+        "ref_big2", 2, "", 1000, "refund_big_key_2",
+    )) is .Err(_)
+    assert ledger.add(make_refund(
+        "ref_big2", 1, "", 1000, "refund_big_key_2",
+    )) is .Ok(.Added(_))
+    assert ledger.add(make_refund(
+        "ref_big3", 1, "", 1000, "refund_big_key_3",
+    )) is .Err(_)
+    assert ledger.reserved_total().minor == max
+    assert ledger.refundable_amount().minor == 0
+    assert ledger.settle("ref_big1", .Succeeded) is .Ok(())
+    assert ledger.settle("ref_big2", .Succeeded) is .Ok(())
+    assert ledger.refunded_total().minor == max
+    assert ledger.is_fully_refunded()
+    // Many small partial refunds hit the same cap exactly.
+    let small = make_ledger(1000)
+    let i: u64 = 0
+    loop {
+        if i >= 1000 { break }
+        assert small.add(make_refund(
+            "ref_s${i}", 1, "", 1000, "refund_small_key_${i}",
+        )) is .Ok(.Added(_))
+        i = i + 1
+    }
+    assert small.reserved_total().minor == 1000
+    assert small.add(make_refund(
+        "ref_s1000", 1, "", 1000, "refund_small_key_1000",
+    )) is .Err(_)
+}
+
+test "differential r4 multi currency checkout mismatch and canonical items" {
+    // A zero-amount item in another currency still mismatches:
+    // zero is not currency-neutral inside a checkout.
+    let mixed: Vec<LineItem> = [
+        LineItem { name: "A", quantity: 1, unit_amount: usd(0) },
+        LineItem {
+            name: "B", quantity: 1,
+            unit_amount: Money { minor: 0, currency: "EUR" },
+        },
+    ]
+    assert checkout_total(mixed) is .Err(_)
+    // Stored items are canonical even when hand-built with a
+    // lowercase currency and a padded name, so they never
+    // disagree in spelling with the computed total.
+    let items: Vec<LineItem> = [
+        LineItem {
+            name: " Notebook ", quantity: 1,
+            unit_amount: Money { minor: 100, currency: "usd" },
+        },
+        LineItem { name: "Pen", quantity: 1, unit_amount: usd(50) },
+    ]
+    let session = match CheckoutSession.new(
+        "cs_mc", items, "",
+        "https://shop.example.com/success",
+        "https://shop.example.com/cancel",
+        1000, 2800, "", Map.new<str, str>(),
+    ) {
+        .Ok(v) => v, .Err(_) => sample_session(),
+    }
+    assert session.amount_total.currency == "USD"
+    assert session.line_items[0].unit_amount.currency == "USD"
+    assert session.line_items[0].name == "Notebook"
+    assert session.validate() == ""
+    let item = match LineItem.new(
+        " Pen ", 1, Money { minor: 50, currency: "eur" },
+    ) {
+        .Ok(v) => v,
+        .Err(_) => LineItem { name: "x", quantity: 1, unit_amount: usd(1) },
+    }
+    assert item.name == "Pen" && item.unit_amount.currency == "EUR"
+}
+
+test "differential r4 idempotency key collision across endpoints" {
+    // The store is keyed by (principal, key) with no endpoint
+    // dimension: the same key and the same raw fingerprint at a
+    // second endpoint replays the first endpoint's result. That
+    // is why fingerprints must be domain-separated.
+    let raw = fingerprint_text("identical-body")
+    let store = test_store()
+    let lease = lease_from(store.begin(
+        "tenant_1", "shared_key_123", raw, 1000, 60,
+    ))
+    assert store.complete(lease, "checkout_res", 1010, 3600) is .Ok(())
+    assert store.begin("tenant_1", "shared_key_123", raw, 1020, 60)
+        is .Ok(.Replay("checkout_res"))
+    // Scoped fingerprints for the two endpoints conflict under
+    // one key instead of replaying across endpoints.
+    let checkout_fp = match scoped_fingerprint("checkout", raw) {
+        .Ok(v) => v, .Err(_) => "",
+    }
+    let refund_fp = match scoped_fingerprint("refund", raw) {
+        .Ok(v) => v, .Err(_) => "",
+    }
+    assert checkout_fp != refund_fp && !checkout_fp.is_empty()
+    let scoped = test_store()
+    let lease2 = lease_from(scoped.begin(
+        "tenant_1", "shared_key_123", checkout_fp, 1000, 60,
+    ))
+    assert scoped.complete(lease2, "checkout_res", 1010, 3600) is .Ok(())
+    assert scoped.begin("tenant_1", "shared_key_123", refund_fp, 1020, 60)
+        is .Ok(.Conflict)
+    assert scoped_fingerprint("", raw) is .Err(_)
+    assert scoped_fingerprint("checkout", "") is .Err(_)
+    // The built-in checkout/refund fingerprints are already
+    // domain-tagged and conflict under a shared key.
+    let tagged = test_store()
+    let lease3 = lease_from(tagged.begin(
+        "tenant_1", "shared_key_123",
+        checkout_fingerprint(sample_session()), 1000, 60,
+    ))
+    assert tagged.complete(lease3, "checkout_res", 1010, 3600) is .Ok(())
+    assert tagged.begin(
+        "tenant_1", "shared_key_123",
+        refund_fingerprint(make_refund(
+            "ref_x", 100, "", 1000, "refund_key_xx1",
+        )),
+        1020, 60,
+    ) is .Ok(.Conflict)
+    // Derived keys separate by scope; scope spelling is
+    // case-sensitive, so one canonical spelling per endpoint.
+    let k_checkout = match derive_idempotency_key(
+        "tenant_1", "checkout", ["order-1"],
+    ) { .Ok(v) => v, .Err(_) => "" }
+    let k_refund = match derive_idempotency_key(
+        "tenant_1", "refund", ["order-1"],
+    ) { .Ok(v) => v, .Err(_) => "" }
+    let k_case = match derive_idempotency_key(
+        "tenant_1", "Checkout", ["order-1"],
+    ) { .Ok(v) => v, .Err(_) => "" }
+    assert k_checkout != k_refund && k_checkout != k_case
+    // Derive fields are bounded in count and size.
+    let many = Vec.new<str>()
+    let i: u64 = 0
+    loop {
+        if i >= MAX_IDEMPOTENCY_DERIVE_FIELDS { break }
+        many.push("field-${i}")
+        i = i + 1
+    }
+    assert derive_idempotency_key("tenant_1", "checkout", many) is .Ok(_)
+    many.push("one-too-many")
+    assert derive_idempotency_key("tenant_1", "checkout", many) is .Err(_)
+    let buf = std.bytes.Bytes.new()
+    let j: u64 = 0
+    loop {
+        if j >= MAX_IDEMPOTENCY_DERIVE_FIELD_BYTES { break }
+        buf.push_byte(97)
+        j = j + 1
+    }
+    let at_cap = buf.to_str() ?? ""
+    assert derive_idempotency_key(
+        "tenant_1", "checkout", [at_cap.clone()],
+    ) is .Ok(_)
+    assert derive_idempotency_key(
+        "tenant_1", "checkout", ["${at_cap}a"],
+    ) is .Err(_)
+}
+
+test "differential r4 webhook event replay after prune is retention bound" {
+    // Retention is the replay horizon, with no floor enforced:
+    // inside it a redelivery is Duplicate, after it (pruned or
+    // not) the same event can be claimed and handled again.
+    // Callers must size retention to the provider's redelivery
+    // horizon; this test pins the semantics they are sizing.
+    let events = test_event_store()
+    let ev = make_event("evt_r4", "{\"id\":\"evt_r4\"}")
+    let claim = claim_from(events.claim("tenant_1", ev, 1000, 60))
+    assert events.complete(claim, 1010, 1) is .Ok(())
+    assert events.claim("tenant_1", ev, 1010, 60) is .Ok(.Duplicate)
+    assert events.prune(1011) == 1
+    assert events.claim("tenant_1", ev, 1011, 60) is .Ok(.Claimed(_))
+    // After retention the mismatch alarm ends too: the same id
+    // with a different payload is a new event, not an error.
+    let events2 = test_event_store()
+    let claim2 = claim_from(events2.claim("tenant_1", ev, 1000, 60))
+    assert events2.complete(claim2, 1010, 1) is .Ok(())
+    assert events2.prune(1011) == 1
+    let altered = make_event(
+        "evt_r4", "{\"id\":\"evt_r4\",\"amount\":999}",
+    )
+    assert events2.claim("tenant_1", altered, 1011, 60)
+        is .Ok(.Claimed(_))
+    // But an event older than the claim age window stays
+    // refused however short the retention was.
+    let events3 = test_event_store()
+    let claim3 = claim_from(events3.claim("tenant_1", ev, 1000, 60))
+    assert events3.complete(claim3, 1010, 1) is .Ok(())
+    assert events3.prune(1011) == 1
+    assert events3.claim(
+        "tenant_1", ev, 1000 + MAX_EVENT_AGE_SECONDS + 1, 60,
+    ) is .Err(_)
+}
+
+test "differential r4 checkout session fixation needs caller uniqueness" {
+    // The library format-checks the session id only: a
+    // predictable id builds, and two sessions may share an id
+    // locally. Unguessable unique ids, storage uniqueness, and
+    // customer binding are the caller's layer (see README).
+    let a = match CheckoutSession.new(
+        "cs_1", sample_items(), "cust_a",
+        "https://shop.example.com/success",
+        "https://shop.example.com/cancel",
+        1000, 2800, "", Map.new<str, str>(),
+    ) { .Ok(v) => v, .Err(_) => sample_session() }
+    let b = match CheckoutSession.new(
+        "cs_1",
+        [LineItem { name: "X", quantity: 1, unit_amount: usd(1) }],
+        "cust_b",
+        "https://shop.example.com/success",
+        "https://shop.example.com/cancel",
+        1000, 2800, "", Map.new<str, str>(),
+    ) { .Ok(v) => v, .Err(_) => sample_session() }
+    assert a.id == b.id
+    // What the library does give the caller: same id, different
+    // customer or total fingerprints differently, so an
+    // idempotency conflict or a stored-fingerprint comparison
+    // catches a fixated or consistently mutated session.
+    assert checkout_fingerprint(a) != checkout_fingerprint(b)
+    let original = sample_session()
+    let stored_fp = checkout_fingerprint(original)
+    let mutated = sample_session()
+    mutated.customer_ref = "cust_attacker"
+    mutated.line_items = [
+        LineItem { name: "Cheap", quantity: 1, unit_amount: usd(1) },
+    ]
+    mutated.amount_total = usd(1)
+    assert mutated.validate() == ""
+    assert checkout_fingerprint(mutated) != stored_fp
+}
+
+test "differential r4 metadata size count cap and padded keys" {
+    let meta = Map.new<str, str>()
+    let i: u64 = 0
+    loop {
+        if i >= 50 { break }
+        meta.insert("k${i}", "v")
+        i = i + 1
+    }
+    assert CheckoutSession.new(
+        "cs_m50", sample_items(), "",
+        "https://shop.example.com/success",
+        "https://shop.example.com/cancel",
+        1000, 2800, "", meta,
+    ) is .Ok(_)
+    meta.insert("k50", "v")
+    assert CheckoutSession.new(
+        "cs_m51", sample_items(), "",
+        "https://shop.example.com/success",
+        "https://shop.example.com/cancel",
+        1000, 2800, "", meta,
+    ) is .Err(_)
+    // Key and value length boundaries.
+    let key64 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    let at_cap = Map.new<str, str>()
+    at_cap.insert(key64.clone(), "v")
+    assert CheckoutSession.new(
+        "cs_mk64", sample_items(), "",
+        "https://shop.example.com/success",
+        "https://shop.example.com/cancel",
+        1000, 2800, "", at_cap,
+    ) is .Ok(_)
+    let over_cap = Map.new<str, str>()
+    over_cap.insert("${key64}a", "v")
+    assert CheckoutSession.new(
+        "cs_mk65", sample_items(), "",
+        "https://shop.example.com/success",
+        "https://shop.example.com/cancel",
+        1000, 2800, "", over_cap,
+    ) is .Err(_)
+    let buf = std.bytes.Bytes.new()
+    let j: u64 = 0
+    loop {
+        if j >= 500 { break }
+        buf.push_byte(118)
+        j = j + 1
+    }
+    let value500 = buf.to_str() ?? ""
+    let value_at_cap = Map.new<str, str>()
+    value_at_cap.insert("note", value500.clone())
+    assert CheckoutSession.new(
+        "cs_mv500", sample_items(), "",
+        "https://shop.example.com/success",
+        "https://shop.example.com/cancel",
+        1000, 2800, "", value_at_cap,
+    ) is .Ok(_)
+    let value_over = Map.new<str, str>()
+    value_over.insert("note", "${value500}v")
+    assert CheckoutSession.new(
+        "cs_mv501", sample_items(), "",
+        "https://shop.example.com/success",
+        "https://shop.example.com/cancel",
+        1000, 2800, "", value_over,
+    ) is .Err(_)
+    // Padded or space-only keys are refused, not trimmed into
+    // aliasing the unpadded key; an internal space is data.
+    for bad_key in [" ", " order", "order "] {
+        let padded = Map.new<str, str>()
+        padded.insert(bad_key.clone(), "v")
+        assert CheckoutSession.new(
+            "cs_mpad", sample_items(), "",
+            "https://shop.example.com/success",
+            "https://shop.example.com/cancel",
+            1000, 2800, "", padded,
+        ) is .Err(_)
+    }
+    let internal = Map.new<str, str>()
+    internal.insert("order id", "v")
+    assert CheckoutSession.new(
+        "cs_mint", sample_items(), "",
+        "https://shop.example.com/success",
+        "https://shop.example.com/cancel",
+        1000, 2800, "", internal,
+    ) is .Ok(_)
+}
+
+test "differential r4 line item quantity overflow and total validates" {
+    assert LineItem.new("A", 1000000, usd(100)) is .Ok(_)
+    assert LineItem.new("A", 1000001, usd(100)) is .Err(_)
+    // total() validates hand-built items instead of pricing
+    // past the quantity cap or at a negative unit amount.
+    let over = LineItem {
+        name: "A", quantity: 1000000000000, unit_amount: usd(100),
+    }
+    assert over.total() is .Err(_)
+    let negative = LineItem {
+        name: "Discount", quantity: 2, unit_amount: usd(-100),
+    }
+    assert negative.total() is .Err(_)
+    let zero_qty = LineItem {
+        name: "A", quantity: 0, unit_amount: usd(100),
+    }
+    assert zero_qty.total() is .Err(_)
+    let unnamed = LineItem {
+        name: "", quantity: 1, unit_amount: usd(100),
+    }
+    assert unnamed.total() is .Err(_)
+    // Multiplication and summation overflow are errors.
+    let big: Vec<LineItem> = [
+        LineItem {
+            name: "A", quantity: 1000000,
+            unit_amount: usd(9223372036854775807),
+        },
+    ]
+    assert checkout_total(big) is .Err(_)
+    let many = Vec.new<LineItem>()
+    let i: u64 = 0
+    loop {
+        if i >= 1000 { break }
+        many.push(LineItem {
+            name: "A", quantity: 1000000,
+            unit_amount: usd(9223372036854),
+        })
+        i = i + 1
+    }
+    assert checkout_total(many) is .Err(_)
+}
+
+test "differential r4 tax discount cannot make a negative total" {
+    // No negative line items: a discount larger than the items
+    // cannot push a checkout total below zero.
+    let discounted: Vec<LineItem> = [
+        LineItem { name: "Item", quantity: 1, unit_amount: usd(1000) },
+        LineItem {
+            name: "Discount", quantity: 1, unit_amount: usd(-1500),
+        },
+    ]
+    assert checkout_total(discounted) is .Err(_)
+    assert CheckoutSession.new(
+        "cs_neg", discounted, "",
+        "https://shop.example.com/success",
+        "https://shop.example.com/cancel",
+        1000, 2800, "", Map.new<str, str>(),
+    ) is .Err(_)
+    // Zero is reachable and is a free checkout: it completes,
+    // still only with a payment reference. Tax is a positive
+    // item; a provider minimum charge is the caller's check.
+    let free: Vec<LineItem> = [
+        LineItem { name: "Free", quantity: 1, unit_amount: usd(0) },
+        LineItem { name: "Tax", quantity: 1, unit_amount: usd(0) },
+    ]
+    let session = match CheckoutSession.new(
+        "cs_free", free, "",
+        "https://shop.example.com/success",
+        "https://shop.example.com/cancel",
+        1000, 2800, "", Map.new<str, str>(),
+    ) { .Ok(v) => v, .Err(_) => sample_session() }
+    assert session.amount_total.minor == 0
+    assert session.complete(1500, "") is .Err(_)
+    assert session.complete(1500, "pay_free") is .Ok(())
+}
+
+test "differential r5 refund ledger count cap bounds scan and replay at cap" {
+    // Failed refunds release their reservation, so without a
+    // count cap one ledger grows without bound and every add
+    // scans it all. Fill to the cap with failed attempts.
+    let ledger = match RefundLedger.new("pay_cap", usd(100)) {
+        .Ok(v) => v,
+        .Err(_) => RefundLedger {
+            payment: "pay_bad",
+            captured_amount: usd(100),
+            refunds: Vec.new<Refund>(),
+        },
+    }
+    let i: u64 = 0
+    loop {
+        if i >= MAX_REFUNDS_PER_LEDGER { break }
+        let refund = match Refund.new(
+            "rf_${i}", "pay_cap", usd(1), "", 1000, "refund-key-${i}",
+        ) {
+            .Ok(v) => v,
+            .Err(_) => Refund {
+                id: "rf_bad", payment_ref: "pay_cap", amount: usd(1),
+                reason: "", status: .Pending, created_at: 1000,
+                idempotency_key: "refund-key-bad",
+            },
+        }
+        assert ledger.add(refund) is .Ok(.Added(_))
+        assert ledger.settle("rf_${i}", .Failed) is .Ok(())
+        i = i + 1
+    }
+    assert ledger.len() == MAX_REFUNDS_PER_LEDGER
+    assert ledger.refundable_amount().minor == 100
+    // A genuinely new refund is refused at the cap, even though
+    // the full capture is refundable again.
+    let extra = match Refund.new(
+        "rf_extra", "pay_cap", usd(1), "", 1000, "refund-key-extra",
+    ) {
+        .Ok(v) => v,
+        .Err(_) => Refund {
+            id: "rf_bad", payment_ref: "pay_cap", amount: usd(1),
+            reason: "", status: .Pending, created_at: 1000,
+            idempotency_key: "refund-key-bad",
+        },
+    }
+    assert ledger.add(extra) is .Err(_)
+    assert ledger.len() == MAX_REFUNDS_PER_LEDGER
+    // Replay and conflict answers still come first at the cap:
+    // a retry of a recorded key must not error into a new key.
+    let retry = match Refund.new(
+        "rf_retry", "pay_cap", usd(1), "", 2000, "refund-key-0",
+    ) {
+        .Ok(v) => v,
+        .Err(_) => extra.clone(),
+    }
+    assert ledger.add(retry) is .Ok(.Replay(_))
+    let conflict = match Refund.new(
+        "rf_conflict", "pay_cap", usd(2), "", 2000, "refund-key-0",
+    ) {
+        .Ok(v) => v,
+        .Err(_) => extra.clone(),
+    }
+    assert ledger.add(conflict) is .Err(_)
+    // Settling and lookup still work at the cap.
+    assert ledger.settle("rf_0", .Failed) is .Ok(())
+    assert ledger.refund_by_id("rf_999") is .Some(_)
+    assert ledger.refund_by_idempotency_key("refund-key-999") is .Some(_)
+}
+
+test "differential r5 scoped fingerprint adoption via begin_scoped" {
+    let store = test_store()
+    let raw = fingerprint_text("identical body")
+    let first = store.begin_scoped(
+        "cust_42", "shared-key-1", "checkout", raw, 1000, 300,
+    )
+    assert first is .Ok(.Started(_))
+    let lease = lease_from(first)
+    let scoped = match scoped_fingerprint("checkout", raw) {
+        .Ok(v) => v,
+        .Err(_) => "",
+    }
+    assert lease.fingerprint == scoped
+    assert store.complete(lease, "cs_1001", 1001, 86400) is .Ok(())
+    // Same key and raw fingerprint at another endpoint
+    // conflicts instead of replaying the checkout result.
+    assert store.begin_scoped(
+        "cust_42", "shared-key-1", "refund", raw, 1002, 300,
+    ) is .Ok(.Conflict)
+    // The same endpoint replays, and a plain begin of the raw
+    // fingerprint conflicts (it was never the claimed request).
+    assert store.begin_scoped(
+        "cust_42", "shared-key-1", "checkout", raw, 1002, 300,
+    ) is .Ok(.Replay(_))
+    assert store.begin(
+        "cust_42", "shared-key-1", raw, 1002, 300,
+    ) is .Ok(.Conflict)
+    // Bad scope or fingerprint is refused before claiming.
+    assert store.begin_scoped(
+        "cust_42", "shared-key-2", "", raw, 1002, 300,
+    ) is .Err(_)
+    assert store.begin_scoped(
+        "cust_42", "shared-key-2", "check out", raw, 1002, 300,
+    ) is .Err(_)
+    assert store.begin_scoped(
+        "cust_42", "shared-key-2", "checkout", "", 1002, 300,
+    ) is .Err(_)
+    assert store.lookup("cust_42", "shared-key-2") is .None
+}
+
+test "differential r5 checkout session id entropy helper" {
+    let entropy: Vec<u8> = [
+        1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16,
+    ]
+    let id = match checkout_session_id_from_entropy(entropy) {
+        .Ok(v) => v,
+        .Err(_) => "",
+    }
+    assert id == "cs_0102030405060708090a0b0c0d0e0f10"
+    assert is_valid_ref(id)
+    // Deterministic in the entropy, different entropy differs.
+    assert checkout_session_id_from_entropy(entropy) is .Ok(_)
+    let other: Vec<u8> = [
+        16, 15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1,
+    ]
+    let other_id = match checkout_session_id_from_entropy(other) {
+        .Ok(v) => v,
+        .Err(_) => "",
+    }
+    assert other_id != id
+    // Under 128 bits, over the bound, and degenerate entropy
+    // are all refused.
+    let short: Vec<u8> = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
+    assert checkout_session_id_from_entropy(short) is .Err(_)
+    let long = Vec.new<u8>()
+    let i: u64 = 0
+    loop {
+        if i >= 65 { break }
+        long.push((i % 251).to_u8())
+        i = i + 1
+    }
+    assert checkout_session_id_from_entropy(long) is .Err(_)
+    let flat = Vec.new<u8>()
+    let j: u64 = 0
+    loop {
+        if j >= 32 { break }
+        flat.push(0)
+        j = j + 1
+    }
+    assert checkout_session_id_from_entropy(flat) is .Err(_)
+    // The minted id builds a session; the OS-random form mints
+    // a valid, distinct id each call.
+    assert CheckoutSession.new(
+        id, sample_items(), "",
+        "https://shop.example.com/success",
+        "https://shop.example.com/cancel",
+        1000, 2800, "", Map.new<str, str>(),
+    ) is .Ok(_)
+    provide { std.sys.Random.Live } {
+        let minted = new_checkout_session_id()?
+        assert minted.starts_with("cs_")
+        assert minted.len() == 67
+        assert is_valid_ref(minted)
+        assert new_checkout_session_id()? != minted
+    }
+}
+
+test "differential r5 metadata unicode key normalization refused" {
+    // NFC, NFD, fullwidth, NBSP-padded, and zero-width keys all
+    // alias or hide an ASCII key at a normalizing provider
+    // while fingerprinting as distinct entries here.
+    for bad_key in [
+        "caf\u{e9}",
+        "cafe\u{301}",
+        "\u{ff4f}rder",
+        "\u{a0}order",
+        "order\u{200b}",
+        "or\u{9}der",
+        "order\u{7f}",
+    ] {
+        let meta = Map.new<str, str>()
+        meta.insert(bad_key.clone(), "v")
+        assert CheckoutSession.new(
+            "cs_muni", sample_items(), "",
+            "https://shop.example.com/success",
+            "https://shop.example.com/cancel",
+            1000, 2800, "", meta,
+        ) is .Err(_)
+    }
+    // ASCII keys with internal space/punctuation and Unicode
+    // values stay valid.
+    let meta = Map.new<str, str>()
+    meta.insert("order id", "caf\u{e9} \u{1f600}")
+    meta.insert("order.id:1-2_3", "v")
+    assert CheckoutSession.new(
+        "cs_mascii", sample_items(), "",
+        "https://shop.example.com/success",
+        "https://shop.example.com/cancel",
+        1000, 2800, "", meta,
+    ) is .Ok(_)
+    // Invisible format characters in free text are controls;
+    // ZWJ joining in real text is not.
+    for bad_reason in [
+        "bad\u{200b}reason",
+        "bad\u{ad}reason",
+        "bad\u{2060}reason",
+        "bad\u{61c}reason",
+    ] {
+        assert Refund.new(
+            "rf_uni", "pay_1", usd(1), bad_reason.clone(), 1000,
+            "refund-key-uni",
+        ) is .Err(_)
+    }
+    assert Refund.new(
+        "rf_zwj", "pay_1", usd(1),
+        "family \u{1f468}\u{200d}\u{1f469}", 1000, "refund-key-zwj",
+    ) is .Ok(_)
+}
+
+test "differential r5 amount parse exponent notation and boundaries" {
+    // Scientific notation and other non-plain forms are refused
+    // at every currency exponent.
+    for bad in [
+        "1e3", "1E3", "1.00e2", "1e-2", "+12.34", ".5", "5.",
+        "1_000.00", "12,34", "\u{ff11}\u{ff12}.34", "\u{2212}12.34",
+        "1.2.3", "NaN", "inf",
+    ] {
+        assert money_from_decimal("USD", bad.clone()) is .Err(_)
+        assert money_from_decimal("JPY", bad.clone()) is .Err(_)
+        assert money_from_decimal("CLF", bad.clone()) is .Err(_)
+    }
+    // Trailing precision past the exponent is refused even
+    // when it is exactly zero.
+    assert money_from_decimal("JPY", "500.0") is .Err(_)
+    assert money_from_decimal("CLF", "1.23450") is .Err(_)
+    assert money_from_decimal("CLF", "1.2345") is .Ok(_)
+    // i64 boundaries at each exponent, both signs.
+    let clf_max = match money_from_decimal("CLF", "922337203685477.5807") {
+        .Ok(v) => v.minor,
+        .Err(_) => 0,
+    }
+    assert clf_max == 9223372036854775807
+    assert money_from_decimal("CLF", "922337203685477.5808") is .Err(_)
+    let clf_min = match money_from_decimal("CLF", "-922337203685477.5808") {
+        .Ok(v) => v.minor,
+        .Err(_) => 0,
+    }
+    assert clf_min == -9223372036854775807 - 1
+    assert money_from_decimal("JPY", "9223372036854775807") is .Ok(_)
+    assert money_from_decimal("JPY", "9223372036854775808") is .Err(_)
+    assert money_from_decimal("KWD", "9223372036854775.807") is .Ok(_)
+    assert money_from_decimal("KWD", "9223372036854775.808") is .Err(_)
+    // Negative zero collapses to zero; codes ISO lists with no
+    // minor unit keep the documented exponent-2 fallthrough.
+    let negzero = match money_from_decimal("USD", "-0.00") {
+        .Ok(v) => v.minor,
+        .Err(_) => 1,
+    }
+    assert negzero == 0
+    assert currency_exponent("XAU") == 2
+    assert currency_exponent("MGA") == 2
+    assert currency_exponent("MRU") == 2
+}
+
+test "differential r5 webhook dual secret rotation" {
+    let old_secret = "old-webhook-secret-0123456789"
+    let new_secret = "new-webhook-secret-0123456789"
+    let payload = "{\"id\":\"evt_rot\",\"type\":\"checkout_session.completed\",\"created\":1000}"
+    // Sender signs with both during the overlap.
+    let dual_header = match sign_webhook_with_secrets(
+        [old_secret.clone(), new_secret.clone()], 1000, payload,
+    ) {
+        .Ok(v) => v,
+        .Err(_) => "",
+    }
+    let parsed = match parse_webhook_header(dual_header) {
+        .Ok(v) => v,
+        .Err(_) => WebhookSignature { timestamp: 0, signatures: [] },
+    }
+    assert parsed.signatures.len() == 2
+    // Receivers on either secret, or both, verify it.
+    assert verify_webhook(old_secret.clone(), dual_header, payload, 1000, 300) is .Ok(_)
+    assert verify_webhook(new_secret.clone(), dual_header, payload, 1000, 300) is .Ok(_)
+    assert verify_webhook_with_secrets(
+        [new_secret.clone(), old_secret.clone()], dual_header, payload, 1000, 300,
+    ) is .Ok(_)
+    // A delivery signed only with the previous secret verifies
+    // at a dual-secret receiver, and stops verifying once the
+    // previous secret is dropped.
+    let old_header = match sign_webhook(old_secret.clone(), 1000, payload) {
+        .Ok(v) => v,
+        .Err(_) => "",
+    }
+    assert verify_webhook_with_secrets(
+        [new_secret.clone(), old_secret.clone()], old_header, payload, 1000, 300,
+    ) is .Ok(_)
+    assert err_of(verify_webhook_with_secrets(
+        [new_secret.clone()], old_header, payload, 1000, 300,
+    )) == "webhook verification failed"
+    // Wrong secret, stale delivery, empty list, over-cap list,
+    // and a misconfigured secret anywhere in the list all fail
+    // with the same generic error, even when another secret in
+    // the list would have matched.
+    assert err_of(verify_webhook_with_secrets(
+        ["wrong-webhook-secret-0123456"], dual_header, payload, 1000, 300,
+    )) == "webhook verification failed"
+    assert err_of(verify_webhook_with_secrets(
+        [old_secret.clone(), new_secret.clone()], dual_header, payload, 2000, 300,
+    )) == "webhook verification failed"
+    assert err_of(verify_webhook_with_secrets(
+        Vec.new<str>(), dual_header, payload, 1000, 300,
+    )) == "webhook verification failed"
+    assert err_of(verify_webhook_with_secrets(
+        [old_secret.clone(), new_secret.clone(), old_secret.clone(), new_secret.clone(), old_secret.clone()],
+        dual_header, payload, 1000, 300,
+    )) == "webhook verification failed"
+    assert err_of(verify_webhook_with_secrets(
+        [new_secret.clone(), "short"], old_header, payload, 1000, 300,
+    )) == "webhook verification failed"
+    // A duplicated receiver secret is tolerated; a duplicated
+    // sender secret, an empty list, and an over-cap list are
+    // refused distinctly at signing time.
+    assert verify_webhook_with_secrets(
+        [old_secret.clone(), old_secret.clone()], old_header, payload, 1000, 300,
+    ) is .Ok(_)
+    assert sign_webhook_with_secrets(
+        [old_secret.clone(), old_secret.clone()], 1000, payload,
+    ) is .Err(_)
+    assert sign_webhook_with_secrets(
+        Vec.new<str>(), 1000, payload,
+    ) is .Err(_)
+    assert sign_webhook_with_secrets(
+        [old_secret.clone(), new_secret.clone(), old_secret.clone(), new_secret.clone(), old_secret.clone()],
+        1000, payload,
+    ) is .Err(_)
+}
+
+test "differential r5 dispute chargeback is caller state not a refund" {
+    // No dispute model: the event parses through the generic
+    // envelope, and the ledger neither knows nor subtracts it.
+    // Freezing refunds on dispute is the caller's layer.
+    let event = parse_webhook_event(
+        "{\"id\":\"dp_1\",\"type\":\"dispute.created\",\"created\":1000}",
+    )
+    assert event is .Ok(_)
+    let event_type = match event {
+        .Ok(v) => v.event_type.clone(),
+        .Err(_) => "",
+    }
+    assert event_type == "dispute.created"
+    let ledger = match RefundLedger.new("pay_dp", usd(1000)) {
+        .Ok(v) => v,
+        .Err(_) => RefundLedger {
+            payment: "pay_bad",
+            captured_amount: usd(1000),
+            refunds: Vec.new<Refund>(),
+        },
+    }
+    assert ledger.refundable_amount().minor == 1000
+    assert ledger.len() == 0
+}
+
+test "differential r6 checkout fingerprint canonicalizes padded item name" {
+    // A hand-built or deserialized session whose item name is
+    // padded -- ASCII or Unicode spaces -- is the same request
+    // as the canonical session CheckoutSession.new stores, so
+    // it must fingerprint the same instead of conflicting into
+    // a second checkout under a new key.
+    let canonical = sample_session()
+    for padded_name in [
+        "  Notebook  ",
+        "\u{a0}Notebook\u{a0}",
+        "\u{3000}Notebook\u{2003}",
+    ] {
+        let padded = sample_session()
+        padded.line_items[0].name = padded_name.clone()
+        assert padded.validate() == ""
+        assert checkout_fingerprint(padded)
+            == checkout_fingerprint(canonical)
+    }
+    // Stored names are trimmed of Unicode spaces too, internal
+    // ones stay data, and a name of only Unicode spaces is
+    // empty -- it used to pass the empty check and price.
+    let item = match LineItem.new("\u{a0}Notebook\u{3000}", 1, usd(100)) {
+        .Ok(v) => v,
+        .Err(_) => sample_items()[0].clone(),
+    }
+    assert item.name == "Notebook"
+    let internal = match LineItem.new("Note\u{a0}book", 1, usd(100)) {
+        .Ok(v) => v,
+        .Err(_) => sample_items()[0].clone(),
+    }
+    assert internal.name == "Note\u{a0}book"
+    assert LineItem.new("\u{a0}\u{3000}", 1, usd(100)) is .Err(_)
+    let blank = LineItem {
+        name: "\u{a0}", quantity: 1, unit_amount: usd(100),
+    }
+    assert blank.total() is .Err(_)
+    // The refund reason canonicalizes the same way, in storage
+    // and in the fingerprint.
+    let padded_refund = match Refund.new(
+        "rf_pad6", "pay_1001", usd(100), "\u{2003}duplicate\u{3000}",
+        1000, "refund-key-pad6",
+    ) {
+        .Ok(v) => v,
+        .Err(_) => make_refund("rf_x", 100, "duplicate", 1000, "refund-key-x6"),
+    }
+    assert padded_refund.reason == "duplicate"
+    let plain_refund = make_refund(
+        "rf_plain6", 100, "duplicate", 1000, "refund-key-plain6",
+    )
+    assert refund_fingerprint(padded_refund)
+        == refund_fingerprint(plain_refund)
+}
+
+test "differential r6 invisible format characters refused in free text" {
+    // The format characters r5 did not cover: invisible math
+    // operators, deprecated format controls, annotation
+    // anchors, tag-block text, and friends render as nothing
+    // while fingerprinting as different text.
+    for bad_reason in [
+        "bad\u{2061}reason",
+        "bad\u{2062}reason",
+        "bad\u{2063}reason",
+        "bad\u{2064}reason",
+        "bad\u{206a}reason",
+        "bad\u{206f}reason",
+        "bad\u{180e}reason",
+        "bad\u{fff9}hidden\u{fffb}reason",
+        "bad\u{34f}reason",
+        "bad\u{e0001}reason",
+        "bad\u{e0041}reason",
+        "bad\u{e007f}reason",
+    ] {
+        assert Refund.new(
+            "rf_inv6", "pay_1", usd(1), bad_reason.clone(), 1000,
+            "refund-key-inv6",
+        ) is .Err(_)
+    }
+    assert LineItem.new("Note\u{2062}book", 1, usd(100)) is .Err(_)
+    let meta = Map.new<str, str>()
+    meta.insert("order", "v\u{e0041}")
+    assert CheckoutSession.new(
+        "cs_inv6", sample_items(), "",
+        "https://shop.example.com/success",
+        "https://shop.example.com/cancel",
+        1000, 2800, "", meta,
+    ) is .Err(_)
+    // Ordinary emoji and ZWJ joining stay valid.
+    assert Refund.new(
+        "rf_emoji6", "pay_1", usd(1),
+        "family \u{1f468}\u{200d}\u{1f469} \u{1f600}", 1000,
+        "refund-key-emoji6",
+    ) is .Ok(_)
+}
+
+test "differential r6 return url host grammar" {
+    // Hosts are validated by grammar, not charset: bracketed
+    // non-IPv6, malformed IPv6, hyphen-edged or over-long DNS
+    // labels, and numeric hosts that are not a strict dotted
+    // quad all used to validate here and then fail -- or
+    // resolve differently -- at a real URL parser.
+    for bad_url in [
+        "https://[127.0.0.1]/ok",
+        "https://[::ffff:999.1.1.1]/ok",
+        "https://[::ffff:127.1]/ok",
+        "https://[1:2:3:4:5:6:7:8:9]/ok",
+        "https://[1::2::3]/ok",
+        "https://[12345::]/ok",
+        "https://[gggg::]/ok",
+        "https://[1.2.3.4::]/ok",
+        "https://a.-b.example.com/ok",
+        "https://a.b-.example.com/ok",
+        "https://999.1.1.1/ok",
+        "https://127.1/ok",
+        "https://2130706433/ok",
+        "https://01.2.3.4/ok",
+        "https://1.2.3.4.5/ok",
+        "https://shop.example.com/\u{a0}ok",
+    ] {
+        assert !url_accepted(bad_url.clone())
+    }
+    let long_label = ""
+    let i: u64 = 0
+    loop {
+        if i >= 64 { break }
+        long_label = "${long_label}a"
+        i = i + 1
+    }
+    assert !url_accepted("https://${long_label}.example.com/ok")
+    for good_url in [
+        "https://shop.example.com/ok",
+        "https://a-b.example.com/ok",
+        "https://127.0.0.1/ok",
+        "https://[::1]/ok",
+        "https://[2001:db8::1]/ok",
+        "https://[::ffff:127.0.0.1]/ok",
+        "https://[1:2:3:4:5:6:7:8]/ok",
+        "http://localhost:8080/ok",
+        "http://127.0.0.1/ok",
+        "http://[::1]/ok",
+    ] {
+        assert url_accepted(good_url.clone())
+    }
+    assert !url_accepted("http://[2001:db8::1]/ok")
+}
+
+test "differential r6 bounded work lease claim and webhook secret shapes" {
+    // Hand-built leases/claims are shape-checked before any
+    // hashing, and an over-long webhook secret or over-cap
+    // secret list still fails generically without unbounded
+    // scan or MAC work per delivery.
+    let store = test_store()
+    let lease = lease_from(store.begin(
+        "cust_42", "key-shape-6", "fp1", 1000, 300,
+    ))
+    let huge = ""
+    let i: u64 = 0
+    loop {
+        if i >= 10000 { break }
+        huge = "${huge}a"
+        i = i + 1
+    }
+    let forged = lease.clone()
+    forged.token = huge.clone()
+    assert store.complete(forged, "res_1", 1001, 300) is .Err(_)
+    let short_forged = lease.clone()
+    short_forged.token = "short"
+    assert store.release(short_forged, 1001) is .Err(_)
+    assert store.lookup("cust 42", "key-shape-6") is .None
+    assert store.lookup("cust_42", "x") is .None
+    assert store.begin("cust_42", "key-shape-6", "fp1", 1001, 300)
+        is .Ok(.InProgress)
+    assert store.complete(lease, "res_1", 1001, 300) is .Ok(())
+
+    let events = test_event_store()
+    let event = make_event("evt_shape6", "{\"id\":\"evt_shape6\"}")
+    let claim = claim_from(events.claim("cust_42", event, 1000, 300))
+    let forged_claim = claim.clone()
+    forged_claim.token = huge.clone()
+    assert events.release(forged_claim, 1001) is .Err(_)
+    assert events.lookup("cust_42", "evt shape") is .None
+    assert events.complete(claim, 1001, 300) is .Ok(())
+
+    let frag_a = "r6-"
+    let frag_b = "webhook-"
+    let unit = "${frag_a}${frag_b}secret-0123456789"
+    let max_secret = ""
+    loop {
+        if max_secret.len() + unit.len() > 1024 { break }
+        max_secret = "${max_secret}${unit}"
+    }
+    loop {
+        if max_secret.len() >= 1024 { break }
+        max_secret = "${max_secret}x"
+    }
+    let payload = "{\"id\":\"evt_b6\",\"type\":\"x.y\",\"created\":1000}"
+    let header = match sign_webhook(max_secret.clone(), 1000, payload) {
+        .Ok(v) => v,
+        .Err(_) => "",
+    }
+    assert verify_webhook(max_secret.clone(), header, payload, 1000, 300)
+        is .Ok(_)
+    // One byte over the cap: generic failure, even though the
+    // header matches the secret's first 1024 bytes.
+    assert err_of(verify_webhook(
+        "${max_secret}x", header, payload, 1000, 300,
+    )) == "webhook verification failed"
+    let many = Vec.new<str>()
+    let j: u64 = 0
+    loop {
+        if j >= 100 { break }
+        many.push(max_secret.clone())
+        j = j + 1
+    }
+    assert err_of(verify_webhook_with_secrets(
+        many, header, payload, 1000, 300,
+    )) == "webhook verification failed"
+}
+
+test "differential r6 webhook replay window boundary and event duplicate" {
+    // Drift exactly at the tolerance verifies in both
+    // directions; one second past it fails. Inside the window
+    // the same delivery verifies again by design, so the
+    // event store -- not the signature -- is what stops the
+    // replay from being handled twice.
+    let frag_a = "r6-"
+    let frag_b = "webhook-"
+    let secret = "${frag_a}${frag_b}secret-0123456789"
+    let payload = "{\"id\":\"evt_replay6\",\"type\":\"x.y\",\"created\":1000}"
+    let header = match sign_webhook(secret.clone(), 1000, payload) {
+        .Ok(v) => v,
+        .Err(_) => "",
+    }
+    assert verify_webhook(secret.clone(), header, payload, 1300, 300)
+        is .Ok(1000)
+    assert verify_webhook(secret.clone(), header, payload, 700, 300)
+        is .Ok(1000)
+    assert verify_webhook(secret.clone(), header, payload, 1301, 300)
+        is .Err(_)
+    assert verify_webhook(secret.clone(), header, payload, 699, 300)
+        is .Err(_)
+    assert verify_webhook(secret.clone(), header, payload, 1100, 300)
+        is .Ok(1000)
+    assert verify_webhook(secret.clone(), header, payload, 1100, 300)
+        is .Ok(1000)
+    let event = match parse_webhook_event(payload) {
+        .Ok(v) => v,
+        .Err(_) => make_event("evt_bad", ""),
+    }
+    let events = test_event_store()
+    let claim = claim_from(events.claim("cust_42", event.clone(), 1100, 300))
+    assert events.complete(claim, 1101, 86400) is .Ok(())
+    assert events.claim("cust_42", event, 1102, 300) is .Ok(.Duplicate)
+}
+
+test "differential r6 idempotency ttl deadline and clock rollback" {
+    // The lease deadline is exclusive for the holder and exact
+    // for recovery; a rolled-back clock neither revives nor
+    // frees a claim; retention reopens the key at its deadline,
+    // not before.
+    let store = test_store()
+    let lease = lease_from(store.begin(
+        "cust_42", "key-boundary-6", "fp1", 1000, 300,
+    ))
+    assert lease.lease_expires_at == 1300
+    assert store.begin("cust_42", "key-boundary-6", "fp1", 999, 300)
+        is .Ok(.InProgress)
+    assert store.complete(lease.clone(), "res_1", 999, 300) is .Err(_)
+    assert store.renew(lease.clone(), 999, 300) is .Err(_)
+    assert store.release(lease.clone(), 999) is .Err(_)
+    assert store.force_expire_claim("cust_42", "key-boundary-6", 1299)
+        is .Err(_)
+    assert store.complete(lease.clone(), "res_1", 1300, 300) is .Err(_)
+    assert store.renew(lease, 1300, 300) is .Err(_)
+    assert store.force_expire_claim("cust_42", "key-boundary-6", 1300)
+        is .Ok(true)
+
+    let store2 = test_store()
+    let lease2 = lease_from(store2.begin(
+        "cust_42", "key-boundary-7", "fp1", 1000, 300,
+    ))
+    assert store2.complete(lease2, "res_1", 1299, 300) is .Ok(())
+    assert store2.begin("cust_42", "key-boundary-7", "fp1", 1598, 300)
+        is .Ok(.Replay(_))
+    assert store2.prune(1598) == 0
+    assert store2.begin("cust_42", "key-boundary-7", "fp2", 1599, 300)
+        is .Ok(.Started(_))
+}
+
+test "differential r6 fingerprint separator injection and json envelope" {
+    // Length-prefixed fields cannot be shifted across
+    // boundaries, in raw fingerprints, checkout metadata, or
+    // derived keys.
+    assert fingerprint_fields(["a;3:foo", "bar"])
+        != fingerprint_fields(["a", "foo;3:bar"])
+    assert fingerprint_fields(["ab", "c"])
+        != fingerprint_fields(["a", "bc"])
+    assert fingerprint_fields(["", "x"])
+        != fingerprint_fields(["x", ""])
+    let m1 = Map.new<str, str>()
+    m1.insert("a", "b")
+    m1.insert("c", "d")
+    let m2 = Map.new<str, str>()
+    m2.insert("a", "b;c=d")
+    assert checkout_fingerprint(session_with("cs_fp6", 2800, m1))
+        != checkout_fingerprint(session_with("cs_fp6", 2800, m2))
+    let k1 = match derive_idempotency_key(
+        "cust_42", "checkout", ["a;b", "c"],
+    ) {
+        .Ok(v) => v,
+        .Err(_) => "",
+    }
+    let k2 = match derive_idempotency_key(
+        "cust_42", "checkout", ["a", "b;c"],
+    ) {
+        .Ok(v) => v,
+        .Err(_) => "",
+    }
+    assert k1 != k2
+    // The envelope reads top-level fields only: a nested
+    // id/type/created earlier in the payload is not extracted,
+    // an escaped duplicate top-level key is refused, trailing
+    // data is refused, and `created` must be a plain integer.
+    let nested = parse_webhook_event(
+        "{\"data\":{\"id\":\"evt_inner\",\"type\":\"inner.type\",\"created\":1},\"id\":\"evt_outer\",\"type\":\"outer.type\",\"created\":1000}",
+    )
+    let event = match nested {
+        .Ok(v) => v,
+        .Err(_) => make_event("evt_bad", ""),
+    }
+    assert event.id == "evt_outer"
+    assert event.event_type == "outer.type"
+    assert event.created_at == 1000
+    assert parse_webhook_event(
+        "{\"id\":\"evt_1\",\"\\u0069d\":\"evt_2\",\"type\":\"x.y\",\"created\":1000}",
+    ) is .Err(_)
+    assert parse_webhook_event(
+        "{\"id\":\"evt_1\",\"type\":\"x.y\",\"created\":1000} garbage",
+    ) is .Err(_)
+    assert parse_webhook_event(
+        "{\"id\":\"evt_1\",\"type\":\"x.y\",\"created\":1000.0}",
+    ) is .Err(_)
+    assert parse_webhook_event(
+        "{\"id\":\"evt_1\",\"type\":\"x.y\",\"created\":1e3}",
+    ) is .Err(_)
+}
+
+test "differential r7 nested duplicate keys strict envelope fails closed" {
+    // A duplicate key nested inside `data` used to be accepted
+    // by the envelope parser, so two consumers of that data
+    // could read different amounts from one verified delivery.
+    // r8 superseded the additive r7 split: the plain parser
+    // now refuses nested duplicates too (see the r8 test).
+    let dup_data = "{\"id\":\"evt_1\",\"type\":\"payment.succeeded\",\"created\":1000,\"data\":{\"object\":{\"amount\":100,\"amount\":999999}}}"
+    assert parse_webhook_event(dup_data) is .Err(_)
+    assert parse_webhook_event_strict(dup_data) is .Err(_)
+    assert validate_json_no_duplicate_keys(dup_data) is .Err(_)
+    for bad_payload in [
+        "{\"id\":\"evt_1\",\"type\":\"x.y\",\"created\":1000,\"data\":{\"amount\":100,\"\\u0061mount\":200}}",
+        "{\"id\":\"evt_1\",\"type\":\"x.y\",\"created\":1000,\"data\":{\"items\":[{\"sku\":\"a\",\"sku\":\"b\"}]}}",
+        "{\"id\":\"evt_1\",\"type\":\"x.y\",\"created\":1000,\"data\":{\"a\":{\"b\":{\"c\":1,\"c\":2}}}}",
+        "{\"id\":\"evt_1\",\"type\":\"x.y\",\"created\":1000,\"data\":{\"caf\u{e9}\":1,\"caf\\u00e9\":2}}",
+        "{\"id\":\"evt_1\",\"type\":\"x.y\",\"created\":1000,\"data\":{\"\u{1f600}\":1,\"\\ud83d\\ude00\":2}}",
+        "{\"id\":\"evt_1\",\"id\":\"evt_2\",\"type\":\"x.y\",\"created\":1000}",
+    ] {
+        assert parse_webhook_event_strict(bad_payload.clone()) is .Err(_)
+    }
+    // The same key in sibling objects, or nested under a
+    // top-level key of the same name, is not a duplicate.
+    let clean = "{\"id\":\"evt_1\",\"type\":\"x.y\",\"created\":1000,\"data\":{\"id\":\"obj_1\",\"left\":{\"amount\":100},\"right\":{\"amount\":200},\"items\":[{\"sku\":\"a\"},{\"sku\":\"a\"}]}}"
+    let event = match parse_webhook_event_strict(clean) {
+        .Ok(v) => v,
+        .Err(_) => make_event("evt_bad", ""),
+    }
+    assert event.id == "evt_1"
+    assert parse_verified_webhook_event_strict(clean, 1100, 300) is .Ok(_)
+    assert parse_verified_webhook_event_strict(clean, 2000, 300) is .Err(_)
+    assert validate_json_no_duplicate_keys("[1,{\"a\":1},{\"a\":2}]") is .Ok(())
+    assert validate_json_no_duplicate_keys("[1,{\"a\":1,\"a\":2}]") is .Err(_)
+    // Malformed input fails closed, never a partial pass:
+    // trailing comma or data, lone surrogates, bad numbers,
+    // and nesting past the depth cap.
+    for malformed in [
+        "",
+        "{\"a\":1,}",
+        "{\"a\":1} garbage",
+        "{\"a\":\"\\ud83d\"}",
+        "{\"a\":\"\\ude00\"}",
+        "{\"a\":01}",
+        "{\"a\":1.}",
+        "{\"a\":+1}",
+        "{a:1}",
+        "[1,2",
+    ] {
+        assert validate_json_no_duplicate_keys(malformed.clone()) is .Err(_)
+    }
+    let deep_ok = ""
+    let deep_bad = ""
+    let i: u64 = 0
+    loop {
+        if i >= 64 { break }
+        deep_ok = "${deep_ok}["
+        i = i + 1
+    }
+    deep_bad = "${deep_ok}["
+    deep_ok = "${deep_ok}1"
+    deep_bad = "${deep_bad}1"
+    let j: u64 = 0
+    loop {
+        if j >= 64 { break }
+        deep_ok = "${deep_ok}]"
+        deep_bad = "${deep_bad}]"
+        j = j + 1
+    }
+    deep_bad = "${deep_bad}]"
+    assert validate_json_no_duplicate_keys(deep_ok) is .Ok(())
+    assert validate_json_no_duplicate_keys(deep_bad) is .Err(_)
+    // One large object: unique keys pass, a repeat at the end
+    // is still caught (sorted comparison, not quadratic).
+    let big = "{"
+    let k: u64 = 0
+    loop {
+        if k >= 2000 { break }
+        if k > 0 { big = "${big}," }
+        big = "${big}\"k${k}\":${k}"
+        k = k + 1
+    }
+    assert validate_json_no_duplicate_keys("${big}}") is .Ok(())
+    assert validate_json_no_duplicate_keys("${big},\"k0\":0}") is .Err(_)
+}
+
+test "differential r7 variation selectors refused in free text" {
+    // Variation selectors render as nothing after most bases,
+    // so text differing only by one looked identical while
+    // fingerprinting as different. The whole class is refused,
+    // including emoji presentation sequences; the base
+    // character stays valid.
+    for bad_reason in [
+        "bad\u{fe00}reason",
+        "bad\u{fe0e}reason",
+        "bad\u{fe0f}reason",
+        "heart \u{2764}\u{fe0f}",
+        "bad\u{e0100}reason",
+        "bad\u{e01ef}reason",
+        "bad\u{180b}reason",
+        "bad\u{180d}reason",
+    ] {
+        assert Refund.new(
+            "rf_vs7", "pay_1", usd(1), bad_reason.clone(), 1000,
+            "refund-key-vs7",
+        ) is .Err(_)
+    }
+    assert LineItem.new("Pen\u{fe0f}", 1, usd(100)) is .Err(_)
+    let meta = Map.new<str, str>()
+    meta.insert("order", "v\u{fe0f}")
+    assert CheckoutSession.new(
+        "cs_vs7", sample_items(), "",
+        "https://shop.example.com/success",
+        "https://shop.example.com/cancel",
+        1000, 2800, "", meta,
+    ) is .Err(_)
+    assert WebhookEvent.new("evt_vs7", "x\u{fe0f}.y", 1000, "{}") is .Err(_)
+    assert Refund.new(
+        "rf_vs7ok", "pay_1", usd(1), "heart \u{2764} sun \u{2600}", 1000,
+        "refund-key-vs7ok",
+    ) is .Ok(_)
+}
+
+test "differential r7 store record cap opt in bounds growth" {
+    // The explicit cap refuses only growth: recorded keys
+    // still answer at the cap, nothing is evicted, and prune
+    // or retention reclaim frees the slot.
+    assert IdempotencyStore.new_with_cap(
+        "test-idempotency-secret-0123456789", 0,
+    ) is .Err(_)
+    assert EventStore.new_with_cap(
+        "test-event-store-secret-0123456789", 0,
+    ) is .Err(_)
+    assert test_store().max_records() == DEFAULT_STORE_MAX_RECORDS
+    assert test_event_store().max_records() == DEFAULT_STORE_MAX_RECORDS
+
+    let store = match IdempotencyStore.new_with_cap(
+        "test-idempotency-secret-0123456789", 1,
+    ) {
+        .Ok(v) => v,
+        .Err(_) => test_store(),
+    }
+    assert store.max_records() == 1
+    let lease = lease_from(store.begin(
+        "cust_42", "key-cap-7a", "fp1", 1000, 300,
+    ))
+    assert store.begin("cust_42", "key-cap-7b", "fp2", 1001, 300)
+        is .Err(_)
+    assert store.begin_scoped(
+        "cust_42", "key-cap-7b", "checkout", "fp2", 1001, 300,
+    ) is .Err(_)
+    assert store.begin("cust_42", "key-cap-7a", "fp1", 1001, 300)
+        is .Ok(.InProgress)
+    assert store.begin("cust_42", "key-cap-7a", "fpX", 1001, 300)
+        is .Ok(.Conflict)
+    assert store.len() == 1
+    assert store.complete(lease, "res_1", 1002, 10) is .Ok(())
+    assert store.begin("cust_42", "key-cap-7a", "fp1", 1003, 300)
+        is .Ok(.Replay(_))
+    assert store.begin("cust_42", "key-cap-7b", "fp2", 1003, 300)
+        is .Err(_)
+    // Reclaiming the completed record past retention replaces
+    // it in place, so it is allowed at the cap.
+    assert store.begin("cust_42", "key-cap-7a", "fp2", 1012, 300)
+        is .Ok(.Started(_))
+    assert store.len() == 1
+
+    let events = match EventStore.new_with_cap(
+        "test-event-store-secret-0123456789", 1,
+    ) {
+        .Ok(v) => v,
+        .Err(_) => test_event_store(),
+    }
+    assert events.max_records() == 1
+    let event1 = make_event("evt_cap7a", "{\"id\":\"evt_cap7a\"}")
+    let event2 = make_event("evt_cap7b", "{\"id\":\"evt_cap7b\"}")
+    let claim = claim_from(events.claim("cust_42", event1.clone(), 1000, 300))
+    assert events.claim("cust_42", event2.clone(), 1001, 300) is .Err(_)
+    assert events.claim("cust_42", event1.clone(), 1001, 300)
+        is .Ok(.InProgress)
+    assert events.complete(claim, 1002, 100) is .Ok(())
+    assert events.claim("cust_42", event1, 1003, 300) is .Ok(.Duplicate)
+    assert events.claim("cust_42", event2.clone(), 1003, 300) is .Err(_)
+    assert events.prune(1102) == 1
+    assert events.claim("cust_42", event2, 1102, 300) is .Ok(.Claimed(_))
+
+    // Takeover of an abandoned claim is the same record, so
+    // it proceeds at the cap while a new event still refuses.
+    let events2 = match EventStore.new_with_cap(
+        "test-event-store-secret-0123456789", 1,
+    ) {
+        .Ok(v) => v,
+        .Err(_) => test_event_store(),
+    }
+    let first = claim_from(events2.claim(
+        "cust_42", make_event("evt_cap7c", "{\"id\":\"evt_cap7c\"}"),
+        1000, 10,
+    ))
+    assert first.lease_expires_at == 1010
+    assert events2.claim(
+        "cust_42", make_event("evt_cap7c", "{\"id\":\"evt_cap7c\"}"),
+        1011, 300,
+    ) is .Ok(.Claimed(_))
+    assert events2.len() == 1
+    assert events2.claim(
+        "cust_42", make_event("evt_cap7d", "{\"id\":\"evt_cap7d\"}"),
+        1011, 300,
+    ) is .Err(_)
+}
+
+test "differential r7 refund currency exponent edges" {
+    // Zero-, two-, three-, and four-decimal currencies at the
+    // ledger boundary: one minor unit over the capture is
+    // refused in every exponent, precision past the exponent
+    // is refused instead of rounded, and a currency change is
+    // refused even when the minor units would fit.
+    let kwd_captured = match money_from_decimal("KWD", "1.234") {
+        .Ok(v) => v,
+        .Err(_) => usd(0),
+    }
+    assert kwd_captured.minor == 1234 && kwd_captured.currency == "KWD"
+    assert money_from_decimal("KWD", "1.2340") is .Err(_)
+    assert money_from_decimal("JPY", "500.0") is .Err(_)
+    assert money_from_decimal("CLF", "1.00010") is .Err(_)
+    let clf = match money_from_decimal("clf", "1.0001") {
+        .Ok(v) => v,
+        .Err(_) => usd(0),
+    }
+    assert clf.minor == 10001 && clf.currency == "CLF"
+    assert clf.format() == "CLF 1.0001"
+    assert Money { minor: 500, currency: "JPY" }.format() == "JPY 500"
+    assert kwd_captured.format() == "KWD 1.234"
+
+    let ledger = match RefundLedger.new("pay_kwd7", kwd_captured) {
+        .Ok(v) => v,
+        .Err(_) => RefundLedger {
+            payment: "pay_bad",
+            captured_amount: usd(1),
+            refunds: Vec.new<Refund>(),
+        },
+    }
+    let over = match Refund.new(
+        "rf_kwd_over", "pay_kwd7",
+        Money { minor: 1235, currency: "KWD" }, "", 1000,
+        "refund-key-kwd-over",
+    ) {
+        .Ok(v) => v,
+        .Err(_) => make_refund("rf_x", 1, "", 1000, "refund-key-x7"),
+    }
+    assert ledger.add(over) is .Err(_)
+    let wrong_currency = match Refund.new(
+        "rf_kwd_usd", "pay_kwd7", usd(100), "", 1000,
+        "refund-key-kwd-usd",
+    ) {
+        .Ok(v) => v,
+        .Err(_) => make_refund("rf_x", 1, "", 1000, "refund-key-x7"),
+    }
+    assert ledger.add(wrong_currency) is .Err(_)
+    // Lowercase currency canonicalizes in storage and replay.
+    let one_fils = match Refund.new(
+        "rf_kwd_1", "pay_kwd7",
+        Money { minor: 1, currency: "kwd" }, "", 1000,
+        "refund-key-kwd-1",
+    ) {
+        .Ok(v) => v,
+        .Err(_) => make_refund("rf_x", 1, "", 1000, "refund-key-x7"),
+    }
+    let added = ledger.add(one_fils)
+    assert added is .Ok(.Added(_))
+    assert ledger.refundable_amount().minor == 1233
+    let replay = match Refund.new(
+        "rf_kwd_1b", "pay_kwd7",
+        Money { minor: 1, currency: "KWD" }, "", 1001,
+        "refund-key-kwd-1",
+    ) {
+        .Ok(v) => v,
+        .Err(_) => make_refund("rf_x", 1, "", 1000, "refund-key-x7"),
+    }
+    assert ledger.add(replay) is .Ok(.Replay(_))
+    assert ledger.settle("rf_kwd_1", .Succeeded) is .Ok(())
+    let rest = match Refund.new(
+        "rf_kwd_rest", "pay_kwd7",
+        Money { minor: 1233, currency: "KWD" }, "", 1002,
+        "refund-key-kwd-rest",
+    ) {
+        .Ok(v) => v,
+        .Err(_) => make_refund("rf_x", 1, "", 1000, "refund-key-x7"),
+    }
+    assert ledger.add(rest) is .Ok(.Added(_))
+    assert ledger.settle("rf_kwd_rest", .Succeeded) is .Ok(())
+    assert ledger.is_fully_refunded()
+
+    // Zero-decimal capture: the full amount refunds, one yen
+    // more does not, and zero or negative refunds refuse in
+    // every exponent.
+    let jpy_ledger = match RefundLedger.new(
+        "pay_jpy7", Money { minor: 500, currency: "JPY" },
+    ) {
+        .Ok(v) => v,
+        .Err(_) => RefundLedger {
+            payment: "pay_bad",
+            captured_amount: usd(1),
+            refunds: Vec.new<Refund>(),
+        },
+    }
+    let jpy_over = match Refund.new(
+        "rf_jpy_over", "pay_jpy7",
+        Money { minor: 501, currency: "JPY" }, "", 1000,
+        "refund-key-jpy-over",
+    ) {
+        .Ok(v) => v,
+        .Err(_) => make_refund("rf_x", 1, "", 1000, "refund-key-x7"),
+    }
+    assert jpy_ledger.add(jpy_over) is .Err(_)
+    for bad_amount in [
+        Money { minor: 0, currency: "JPY" },
+        Money { minor: 0, currency: "KWD" },
+        Money { minor: -1, currency: "CLF" },
+        Money { minor: 100, currency: "KW" },
+    ] {
+        assert Refund.new(
+            "rf_bad7", "pay_jpy7", bad_amount, "", 1000,
+            "refund-key-bad7",
+        ) is .Err(_)
+    }
+}
+
+test "differential r7 webhook rotation overlap boundaries" {
+    // Staged roll at the secret cap, header signature cap,
+    // byte-form equivalence, and the end of the overlap: a
+    // freshly re-signed delivery under the dropped secret
+    // still refuses, so rotation cannot be undone by replay.
+    let secrets: Vec<str> = [
+        "r7-webhook-secret-one-012345",
+        "r7-webhook-secret-two-012345",
+        "r7-webhook-secret-three-0123",
+        "r7-webhook-secret-four-01234",
+    ]
+    let payload = "{\"id\":\"evt_rot7\",\"type\":\"x.y\",\"created\":1000,\"data\":{\"amount\":100}}"
+    let header = match sign_webhook_with_secrets(secrets, 1000, payload) {
+        .Ok(v) => v,
+        .Err(_) => "",
+    }
+    let parsed = match parse_webhook_header(header) {
+        .Ok(v) => v,
+        .Err(_) => WebhookSignature { timestamp: 0, signatures: [] },
+    }
+    assert parsed.signatures.len() == 4
+    for secret in secrets {
+        assert verify_webhook(secret.clone(), header, payload, 1000, 300)
+            is .Ok(_)
+    }
+    assert verify_webhook_with_secrets(
+        [secrets[3].clone(), secrets[2].clone(), secrets[1].clone(), secrets[0].clone()],
+        header, payload, 1000, 300,
+    ) is .Ok(_)
+    assert sign_webhook_with_secrets(secrets, -1, payload) is .Err(_)
+
+    // Header v1 cap: eight copies of a valid signature still
+    // verify, nine refuse at parse time.
+    let single = match sign_webhook(secrets[0].clone(), 1000, payload) {
+        .Ok(v) => v,
+        .Err(_) => "",
+    }
+    let hex = single[10..single.len()].clone()
+    let eight = "t=1000"
+    let i: u64 = 0
+    loop {
+        if i >= 8 { break }
+        eight = "${eight},v1=${hex}"
+        i = i + 1
+    }
+    assert verify_webhook(secrets[0].clone(), eight, payload, 1000, 300)
+        is .Ok(_)
+    assert parse_webhook_header("${eight},v1=${hex}") is .Err(_)
+    assert parse_webhook_header("t=1000,t=1000,v1=${hex}") is .Err(_)
+    assert verify_webhook(
+        secrets[0].clone(), "${single},v0=abcd", payload, 1000, 300,
+    ) is .Ok(_)
+
+    // Byte forms agree with the string forms during overlap.
+    let byte_header = match sign_webhook_with_secrets_bytes(
+        [bytes_of(secrets[0].clone()), bytes_of(secrets[1].clone())],
+        1000, bytes_of(payload),
+    ) {
+        .Ok(v) => v,
+        .Err(_) => "",
+    }
+    assert verify_webhook_with_secrets_bytes(
+        [bytes_of(secrets[1].clone())], byte_header,
+        bytes_of(payload), 1000, 300,
+    ) is .Ok(_)
+
+    // End of overlap: the old secret re-signs fresh, the
+    // new-only receiver still refuses generically, and the
+    // strict envelope only runs on what verified.
+    let resigned_old = match sign_webhook(secrets[0].clone(), 2000, payload) {
+        .Ok(v) => v,
+        .Err(_) => "",
+    }
+    assert err_of(verify_webhook_with_secrets(
+        [secrets[1].clone()], resigned_old, payload, 2000, 300,
+    )) == "webhook verification failed"
+    assert verify_webhook_with_secrets(
+        [secrets[1].clone(), secrets[0].clone()],
+        resigned_old, payload, 2000, 300,
+    ) is .Ok(2000)
+    assert parse_verified_webhook_event_strict(payload, 2000, 1500)
+        is .Ok(_)
+}
+
+test "differential r8 strict parsing and store cap are the defaults" {
+    // r7 shipped the strict scan and the record cap as opt-ins,
+    // so the copy-paste path (plain parsers, `Store.new`, the
+    // example) kept the nested-duplicate ambiguity and
+    // unbounded in-memory growth. Adoption is the residual:
+    // the defaults themselves must fail closed, with the
+    // `_strict` names and `new_with_cap` kept for callers who
+    // want to say so explicitly or size the cap themselves.
+    let dup_data = "{\"id\":\"evt_1\",\"type\":\"payment.succeeded\",\"created\":1000,\"data\":{\"object\":{\"amount\":100,\"amount\":999999}}}"
+    assert parse_webhook_event(dup_data) is .Err(_)
+    assert parse_verified_webhook_event(dup_data, 1100, 300) is .Err(_)
+    assert parse_webhook_event(
+        "{\"id\":\"evt_1\",\"type\":\"x.y\",\"created\":1000,\"data\":{\"amount\":100,\"\\u0061mount\":200}}",
+    ) is .Err(_)
+    // Nesting past the depth cap is refused by the plain
+    // parser too, not only by the strict alias.
+    let deep = "{\"id\":\"evt_1\",\"type\":\"x.y\",\"created\":1000,\"data\":"
+    let i: u64 = 0
+    loop {
+        if i >= 70 { break }
+        deep = "${deep}["
+        i = i + 1
+    }
+    deep = "${deep}1"
+    let j: u64 = 0
+    loop {
+        if j >= 70 { break }
+        deep = "${deep}]"
+        j = j + 1
+    }
+    assert parse_webhook_event("${deep}}") is .Err(_)
+    // Clean payloads, including the same key in sibling
+    // objects, still parse through every name.
+    let clean = "{\"id\":\"evt_1\",\"type\":\"x.y\",\"created\":1000,\"data\":{\"left\":{\"amount\":100},\"right\":{\"amount\":200}}}"
+    assert parse_webhook_event(clean) is .Ok(_)
+    assert parse_verified_webhook_event(clean, 1100, 300) is .Ok(_)
+    assert parse_webhook_event_strict(clean) is .Ok(_)
+
+    // Both default stores carry a finite cap; `new_with_cap`
+    // still sizes it, and 0 is still refused rather than
+    // silently restoring unbounded growth.
+    assert test_store().max_records() == DEFAULT_STORE_MAX_RECORDS
+    assert test_event_store().max_records() == DEFAULT_STORE_MAX_RECORDS
+    assert DEFAULT_STORE_MAX_RECORDS > 0
+    assert IdempotencyStore.new_with_cap(
+        "test-idempotency-secret-0123456789", 0,
+    ) is .Err(_)
+    assert EventStore.new_with_cap(
+        "test-event-store-secret-0123456789", 0,
+    ) is .Err(_)
+}
+
+test "audit: localhost evil sign flip currency equality hmac lease" {
+    for url in [
+        "http://localhost.evil.com/success",
+        "http://localhost@evil.com/success",
+        "https://user:pass@evil.com/success",
+        "https://user@evil.com/success",
+    ] {
+        assert !url_accepted(url)
+    }
+    assert url_accepted("http://localhost:3000/success")
+    assert url_accepted("https://shop.example.com/success")
+    assert parse_money("-USD -12.34") is .Err(_)
+    assert parse_money("-USD +12.34") is .Err(_)
+    match parse_money("-USD 12.34") {
+        .Ok(m) => assert m.minor == -1234,
+        .Err(_) => assert false,
+    }
+    let bad_a = Money { minor: 100, currency: "US" }
+    let bad_b = Money { minor: 100, currency: "EU" }
+    assert !bad_a.eq(bad_b)
+    assert bad_a.add(bad_b) is .Err(_)
+    assert bad_a.compare(bad_b) is .Err(_)
+    // Lease tokens are HMAC-SHA256 under the store secret over
+    // the length-prefixed canonical fields, not a raw SHA-256
+    // with the secret as a field.
+    let secret = "0123456789abcdef0123456789abcdef"
+    let token = lease_token_for(
+        secret, "user-1", "key-12345678", "fp-abc", 7)
+    let canonical = "20:idempotency-lease-v3;6:user-1;12:key-12345678;6:fp-abc;1:7;"
+    let expected = hex_encode(vec_of_32(std.crypto.hmac_sha256(
+        bytes_of(secret), bytes_of(canonical))))
+    assert token == expected
+    assert token != fingerprint_fields([
+        "idempotency-lease-v2", secret.clone(), "user-1",
+        "key-12345678", "fp-abc", "7",
+    ])
+    let store = match IdempotencyStore.new(secret) {
+        .Ok(v) => v,
+        .Err(_) => test_store(),
+    }
+    let begun = store.begin("user-1", "key-12345678", "fp-abc", 1000, 3600)
+    match begun {
+        .Ok(.Started(lease)) => {
+            assert lease.token.len() == 64
+            assert store.complete(lease, "cs_ok", 1001, 3600) is .Ok(())
+        },
+        _ => assert false,
+    }
+}
+
+
+test "differential r9 event claim hmac invisible host degenerate secret" {
+    // The audit fix keyed idempotency lease tokens with HMAC
+    // but left the event claim token (and its stored hash) as
+    // a raw SHA-256 with the secret as a field. Same class,
+    // same fix: event-claim-v2 / event-claim-hash-v2 are
+    // HMAC-SHA256 under the store secret, and a token minted
+    // the old way cannot complete a claim.
+    let secret = "test-event-store-secret-0123456789"
+    let store = test_event_store()
+    let event = make_event("evt_1", "{\"id\":\"evt_1\"}")
+    let claim = claim_from(store.claim("tenant_1", event, 1000, 300))
+    assert claim.fencing_token == 1
+    let canonical = "14:event-claim-v2;8:tenant_1;5:evt_1;64:${claim.payload_hash};1:1;"
+    let expected = hex_encode(vec_of_32(std.crypto.hmac_sha256(
+        bytes_of(secret), bytes_of(canonical))))
+    assert claim.token == expected
+    let old_token = fingerprint_fields([
+        "event-claim-v1", secret.clone(), "tenant_1", "evt_1",
+        claim.payload_hash.clone(), "1",
+    ])
+    assert claim.token != old_token
+    let forged = claim.clone()
+    forged.token = old_token
+    assert store.complete(forged, 1001, 3600) is .Err(_)
+    assert store.complete(claim, 1001, 3600) is .Ok(())
+
+    // The rest of the default-ignorable set renders as
+    // nothing: Mongolian FVS4 U+180F (the one variation
+    // selector r7 missed), Hangul/Khmer fillers, specials,
+    // shorthand/musical format controls, and the unassigned
+    // tag plane. None may make up or pad a free-text field.
+    for invisible in [
+        "\u{180f}", "\u{115f}", "\u{1160}", "\u{17b4}",
+        "\u{17b5}", "\u{3164}", "\u{ffa0}", "\u{fff0}",
+        "\u{fff8}", "\u{1bca0}", "\u{1d173}", "\u{1d182}",
+        "\u{e0080}", "\u{e01f0}",
+    ] {
+        assert LineItem.new(invisible.clone(), 1, usd(100)) is .Err(_)
+        assert LineItem.new("Pen${invisible}", 1, usd(100)) is .Err(_)
+        assert Refund.new(
+            "ref_1", "pay_1", usd(100), "x${invisible}",
+            1000, "refund_key_1",
+        ) is .Err(_)
+    }
+    let md = Map.new<str, str>()
+    md.insert("k", "\u{180f}")
+    assert CheckoutSession.new(
+        "cs_1", sample_items(), "",
+        "https://shop.example.com/success",
+        "https://shop.example.com/cancel",
+        1000, 2800, "", md,
+    ) is .Err(_)
+    // Joiners join real text inside a name/reason, but a
+    // name of only joiners is empty and edge joiners are
+    // invisible padding the canonical form strips; an event
+    // type is an identifier and refuses joiners outright.
+    assert LineItem.new("\u{200d}", 1, usd(100)) is .Err(_)
+    assert LineItem.new("\u{200c}\u{200d}", 1, usd(100)) is .Err(_)
+    match LineItem.new("\u{200d}Pen\u{200c}", 1, usd(100)) {
+        .Ok(item) => assert item.name == "Pen",
+        .Err(_) => assert false,
+    }
+    assert LineItem.new("a\u{200d}b", 1, usd(100)) is .Ok(_)
+    // An empty reason is valid, so a joiner-only reason
+    // canonicalizes to it instead of storing invisible text.
+    match Refund.new(
+        "ref_1", "pay_1", usd(100), "\u{200d}",
+        1000, "refund_key_1",
+    ) {
+        .Ok(refund) => assert refund.reason == "",
+        .Err(_) => assert false,
+    }
+    assert WebhookEvent.new("evt_1", "x\u{200d}y", 1000, "{}") is .Err(_)
+    assert WebhookEvent.new("evt_1", "x\u{180f}y", 1000, "{}") is .Err(_)
+
+    // A host ending in a number is an IPv4 address to a
+    // WHATWG URL parser, however it reads here: hex forms
+    // resolve to loopback, a numeric last label is refused
+    // there. Only the strict dotted quad stays valid.
+    for bad_url in [
+        "https://0x7f000001/ok",
+        "https://0x7f.0.0.1/ok",
+        "https://0X7F.1/ok",
+        "https://shop.example.123/ok",
+        "https://shop.example.0x10/ok",
+        "http://0x7f000001/ok",
+    ] {
+        assert !url_accepted(bad_url.clone())
+    }
+    assert url_accepted("https://shop.example.com/ok")
+    assert url_accepted("https://127.0.0.1/ok")
+    assert url_accepted("https://123shop.example.com/ok")
+
+    // One repeated byte is not a secret, however long:
+    // both stores and webhook signing refuse it, and
+    // verification fails generically even for a delivery
+    // correctly signed with it.
+    assert IdempotencyStore.new(
+        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    ) is .Err(_)
+    assert EventStore.new(
+        "                                ",
+    ) is .Err(_)
+    assert sign_webhook("aaaaaaaaaaaaaaaa", 1000, "{}") is .Err(_)
+    let degenerate_mac = hex_encode(vec_of_32(
+        std.crypto.hmac_sha256(
+            bytes_of("aaaaaaaaaaaaaaaa"), bytes_of("1000.{}"))))
+    assert verify_webhook(
+        "aaaaaaaaaaaaaaaa", "t=1000,v1=${degenerate_mac}",
+        "{}", 1000, 300,
+    ) is .Err(_)
+    assert sign_webhook(
+        "whsec_test_secret_0123456789", 1000, "{}",
+    ) is .Ok(_)
+}
+
+test "differential r10 money format placeholder periodic secret" {
+    // format() must not echo a raw invalid currency: a
+    // crafted code would otherwise inject a fake amount
+    // line into a log/receipt, and "JPYX" would silently
+    // format at the two-decimal default exponent.
+    assert Money { minor: 123, currency: "USD\nFAKE 999.00" }.format()
+        == "??? 1.23"
+    assert Money { minor: 123, currency: "" }.format() == "??? 1.23"
+    assert Money { minor: -500, currency: "JPYX" }.format()
+        == "-??? 5.00"
+    assert Money { minor: 123, currency: "US" }.format() == "??? 1.23"
+    assert parse_money("??? 1.23") is .Err(_)
+    // A valid code still canonicalizes and round-trips.
+    assert Money { minor: 123, currency: "usd" }.format() == "USD 1.23"
+    assert usd(123).format() == "USD 1.23"
+
+    // An exact repetition of a pattern at most half the
+    // length is degenerate like one repeated byte: its
+    // entropy is at most half its length. Both stores,
+    // webhook signing (single and rotation list), and
+    // session-id entropy refuse it; verification fails
+    // generically even correctly signed with it.
+    for patterned in [
+        "abababababababababababababababab",
+        "abcabcabcabcabcabcabcabcabcabcab",
+        "abcdabcdabcdabcdabcdabcdabcdabcd",
+        "0123456789abcdef0123456789abcdef",
+        "passwordpasswordpasswordpassword",
+    ] {
+        assert IdempotencyStore.new(patterned.clone()) is .Err(_)
+        assert EventStore.new(patterned.clone()) is .Err(_)
+    }
+    assert sign_webhook("abcdabcdabcdabcd", 1000, "{}") is .Err(_)
+    assert sign_webhook("abcdabcdabcdabcda", 1000, "{}") is .Err(_)
+    assert sign_webhook_with_secrets(
+        ["whsec_test_secret_0123456789", "abababababababab"],
+        1000, "{}",
+    ) is .Err(_)
+    let patterned_mac = hex_encode(vec_of_32(
+        std.crypto.hmac_sha256(
+            bytes_of("abcdabcdabcdabcd"), bytes_of("1000.{}"))))
+    assert verify_webhook(
+        "abcdabcdabcdabcd", "t=1000,v1=${patterned_mac}",
+        "{}", 1000, 300,
+    ) is .Err(_)
+    assert checkout_session_id_from_entropy(
+        bytes_of("abababababababab")) is .Err(_)
+    // Near misses are not exact repetitions and stay valid:
+    // one byte breaks the period, and ordinary test secrets
+    // are not periodic.
+    assert IdempotencyStore.new(
+        "0123456789abcdef0123456789abcdeX") is .Ok(_)
+    assert IdempotencyStore.new(
+        "test-idempotency-secret-0123456789") is .Ok(_)
+    assert sign_webhook(
+        "whsec_test_secret_0123456789", 1000, "{}") is .Ok(_)
 }
