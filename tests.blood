@@ -45,6 +45,74 @@ fn sample_session() -> CheckoutSession {
     }
 }
 
+fn test_store() -> IdempotencyStore {
+    match IdempotencyStore.new("test-idempotency-secret-0123456789") {
+        .Ok(v) => v,
+        .Err(m) => {
+            assert m == ""
+            match IdempotencyStore.new("test-idempotency-secret-0123456789") {
+                .Ok(v) => v,
+                .Err(_) => IdempotencyStore {
+                    records: Map.new<str, IdempotencyRecord>(),
+                    secret: "test-idempotency-secret-0123456789",
+                    next_fencing_token: 1,
+                },
+            }
+        }
+    }
+}
+
+fn lease_from(result: Result<IdempotencyDecision, str>) -> IdempotencyLease {
+    match result {
+        .Ok(.Started(lease)) => lease.clone(),
+        _ => IdempotencyLease {
+            key: "",
+            fingerprint: "",
+            fencing_token: 0,
+            token: "",
+            lease_expires_at: 0,
+        },
+    }
+}
+
+fn make_refund(
+    id: str,
+    minor: i64,
+    reason: str,
+    created_at: i64,
+    key: str,
+) -> Refund {
+    match Refund.new(id, "pay_1001", usd(minor), reason, created_at, key) {
+        .Ok(v) => v,
+        .Err(m) => {
+            assert m == ""
+            Refund {
+                id: "ref_bad",
+                payment_ref: "pay_1001",
+                amount: usd(1),
+                reason: "",
+                status: .Pending,
+                created_at: 0,
+                idempotency_key: "refund_bad_key_1",
+            }
+        }
+    }
+}
+
+fn make_ledger(captured_minor: i64) -> RefundLedger {
+    match RefundLedger.new("pay_1001", usd(captured_minor)) {
+        .Ok(v) => v,
+        .Err(m) => {
+            assert m == ""
+            RefundLedger {
+                payment_ref: "pay_bad",
+                captured: usd(captured_minor),
+                refunds: Vec.new<Refund>(),
+            }
+        }
+    }
+}
+
 test "currency normalization and exponents" {
     assert normalize_currency("usd") == "USD"
     assert normalize_currency(" IdR ") == "IDR"
@@ -296,45 +364,192 @@ test "idempotency key validation and derivation" {
 }
 
 test "idempotency store distinguishes start replay progress conflict" {
-    let store = IdempotencyStore.new()
+    let store = test_store()
     let key = "checkout_order-1001"
     let fp = fingerprint_fields(["checkout", "order-1001"])
-    assert store.begin(key, fp, 1000, 3600) is .Ok(.Started)
+    let first = store.begin(key, fp, 1000, 3600)
+    assert first is .Ok(.Started(_))
+    let lease = lease_from(first)
+    assert lease.key == key
+    assert lease.fingerprint == fp
+    assert lease.fencing_token == 1
+    assert lease.token.len() == 64
+    assert lease.lease_expires_at == 4600
     // Same key and request while the first attempt runs.
     assert store.begin(key, fp, 1001, 3600) is .Ok(.InProgress)
     // Same key, different request.
     let other = fingerprint_fields(["checkout", "order-9999"])
     assert store.begin(key, other, 1001, 3600) is .Ok(.Conflict)
-    assert store.complete(key, "cs_1001") is .Ok(())
+    assert store.complete(lease, "cs_1001", 1100, 3600) is .Ok(())
     // A retry now replays the recorded result.
-    let replay = store.begin(key, fp, 1002, 3600)
+    let replay = store.begin(key, fp, 1101, 3600)
     assert replay is .Ok(.Replay("cs_1001"))
-    assert store.begin(key, other, 1002, 3600) is .Ok(.Conflict)
-    // Completing again with the same result is harmless; a
-    // different result is refused.
-    assert store.complete(key, "cs_1001") is .Ok(())
-    assert store.complete(key, "cs_other") is .Err(_)
+    assert store.begin(key, other, 1101, 3600) is .Ok(.Conflict)
+    // Completing again with the same lease and result inside
+    // retention is harmless; a different result is refused.
+    assert store.complete(lease, "cs_1001", 1102, 3600) is .Ok(())
+    assert store.complete(lease, "cs_other", 1102, 3600) is .Err(_)
     assert store.len() == 1
+    assert IdempotencyStore.new("short") is .Err(_)
+    assert IdempotencyStore.new("") is .Err(_)
 }
 
-test "idempotency store release expiry and prune" {
-    let store = IdempotencyStore.new()
+test "idempotency store release completed retention and prune" {
+    let store = test_store()
     let key = "refund_order-1001"
     let fp = fingerprint_text("refund order-1001")
-    assert store.begin(key, fp, 1000, 60) is .Ok(.Started)
-    assert store.release(key)
+    let first = store.begin(key, fp, 1000, 60)
+    assert first is .Ok(.Started(_))
+    let lease = lease_from(first)
+    assert store.release(lease, 1001) is .Ok(())
     assert store.len() == 0
-    assert store.begin(key, fp, 1001, 60) is .Ok(.Started)
-    // After the ttl the record is treated as absent.
-    assert store.begin(key, fp, 2000, 60) is .Ok(.Started)
-    assert store.complete(key, "ref_1") is .Ok(())
-    assert !store.release(key)
-    assert store.prune(3000) == 1
+    // The released lease is dead, and the next claim fences higher.
+    assert store.complete(lease, "ref_1", 1002, 60) is .Err(_)
+    assert store.release(lease, 1002) is .Err(_)
+    let second = store.begin(key, fp, 1003, 60)
+    assert second is .Ok(.Started(_))
+    let lease2 = lease_from(second)
+    assert lease2.fencing_token > lease.fencing_token
+    assert lease2.token != lease.token
+    assert store.complete(lease2, "ref_1", 1010, 60) is .Ok(())
+    // Completed records cannot be released or renewed.
+    assert store.release(lease2, 1011) is .Err(_)
+    assert store.renew(lease2, 1011, 60) is .Err(_)
+    assert store.begin(key, fp, 1069, 60) is .Ok(.Replay("ref_1"))
+    // Retention ends at 1070; only then may the key start afresh.
+    assert store.prune(1069) == 0
+    assert store.prune(1070) == 1
     assert store.len() == 0
+    let third = store.begin(key, fp, 1071, 60)
+    assert third is .Ok(.Started(_))
+    assert lease_from(third).fencing_token > lease2.fencing_token
     assert store.begin("short", fp, 1000, 60) is .Err(_)
     assert store.begin(key, "", 1000, 60) is .Err(_)
     assert store.begin(key, fp, 1000, 0) is .Err(_)
-    assert store.complete("never_claimed_key", "ref_1") is .Err(_)
+    assert store.begin(key, fp, -1, 60) is .Err(_)
+    let ghost = IdempotencyLease {
+        key: "never_claimed_key",
+        fingerprint: fp,
+        fencing_token: 1,
+        token: "0000000000000000000000000000000000000000000000000000000000000000",
+        lease_expires_at: 9999,
+    }
+    assert store.complete(ghost, "ref_1", 1000, 60) is .Err(_)
+    assert store.release(ghost, 1000) is .Err(_)
+    assert store.renew(ghost, 1000, 60) is .Err(_)
+}
+
+test "idempotency fencing rejects foreign and forged leases" {
+    let store = test_store()
+    let key = "checkout_order-2002"
+    let fp = fingerprint_fields(["checkout", "order-2002"])
+    let lease = lease_from(store.begin(key, fp, 1000, 3600))
+    // Wrong token.
+    let forged = lease.clone()
+    forged.token = "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+    assert store.complete(forged, "cs_evil", 1001, 3600) is .Err(_)
+    assert store.release(forged, 1001) is .Err(_)
+    assert store.renew(forged, 1001, 3600) is .Err(_)
+    // Right token, wrong fingerprint.
+    let wrong_fp = lease.clone()
+    wrong_fp.fingerprint = fingerprint_fields(["checkout", "order-9999"])
+    assert store.complete(wrong_fp, "cs_evil", 1001, 3600) is .Err(_)
+    assert store.release(wrong_fp, 1001) is .Err(_)
+    // Right token, wrong fencing generation.
+    let wrong_gen = lease.clone()
+    wrong_gen.fencing_token = lease.fencing_token + 1
+    assert store.complete(wrong_gen, "cs_evil", 1001, 3600) is .Err(_)
+    assert store.release(wrong_gen, 1001) is .Err(_)
+    // A lease minted by another store (different secret) for the
+    // same key, fingerprint, and generation does not transfer.
+    let other_store = match IdempotencyStore.new(
+        "other-idempotency-secret-0123456789",
+    ) {
+        .Ok(v) => v,
+        .Err(_) => test_store(),
+    }
+    let foreign = lease_from(other_store.begin(key, fp, 1000, 3600))
+    assert foreign.fencing_token == lease.fencing_token
+    assert foreign.token != lease.token
+    assert store.complete(foreign, "cs_evil", 1001, 3600) is .Err(_)
+    assert store.release(foreign, 1001) is .Err(_)
+    // None of the attacks disturbed the claim, and the forged
+    // result was never recorded for the real owner to replay.
+    assert store.begin(key, fp, 1002, 3600) is .Ok(.InProgress)
+    assert store.complete(lease, "cs_2002", 1003, 3600) is .Ok(())
+    assert store.begin(key, fp, 1004, 3600) is .Ok(.Replay("cs_2002"))
+    // Even after completion, a foreign lease cannot confirm or
+    // replace the result.
+    assert store.complete(forged, "cs_2002", 1005, 3600) is .Err(_)
+    assert store.complete(forged, "cs_evil", 1005, 3600) is .Err(_)
+}
+
+test "idempotency in-progress claim is never taken over silently" {
+    let store = test_store()
+    let key = "refund_order-3003"
+    let fp = fingerprint_text("refund order-3003")
+    let lease = lease_from(store.begin(key, fp, 1000, 60))
+    // Lease deadline is 1060. Before it, force expiry refuses.
+    assert store.force_expire_claim(key, 1059) is .Err(_)
+    // Past the deadline the claim still blocks duplicates: no
+    // silent takeover, no prune, and the stale holder can no
+    // longer complete, renew, or release.
+    assert store.begin(key, fp, 5000, 60) is .Ok(.InProgress)
+    let other = fingerprint_text("refund order-9999")
+    assert store.begin(key, other, 5000, 60) is .Ok(.Conflict)
+    assert store.prune(5000) == 0
+    assert store.len() == 1
+    assert store.complete(lease, "ref_late", 5000, 60) is .Err(_)
+    assert store.renew(lease, 5000, 60) is .Err(_)
+    assert store.release(lease, 5000) is .Err(_)
+    // Editing the lease struct's deadline extends nothing.
+    let tampered = lease.clone()
+    tampered.lease_expires_at = 999999
+    assert store.complete(tampered, "ref_late", 5000, 60) is .Err(_)
+    // Explicit recovery after provider verification frees the
+    // key under a higher fencing token; the stale lease stays
+    // fenced out of the new claim.
+    assert store.force_expire_claim(key, 5000) is .Ok(true)
+    assert store.force_expire_claim(key, 5000) is .Ok(false)
+    let next = lease_from(store.begin(key, fp, 5001, 60))
+    assert next.fencing_token > lease.fencing_token
+    assert store.complete(lease, "ref_stale", 5002, 60) is .Err(_)
+    assert store.release(lease, 5002) is .Err(_)
+    assert store.renew(lease, 5002, 60) is .Err(_)
+    assert store.complete(next, "ref_3003", 5003, 3600) is .Ok(())
+    assert store.begin(key, fp, 5004, 60) is .Ok(.Replay("ref_3003"))
+    // Force expiry never touches a completed record.
+    assert store.force_expire_claim(key, 9999) is .Ok(false)
+    assert store.begin(key, fp, 5005, 60) is .Ok(.Replay("ref_3003"))
+}
+
+test "idempotency renew extends the lease deadline" {
+    let store = test_store()
+    let key = "checkout_order-4004"
+    let fp = fingerprint_fields(["checkout", "order-4004"])
+    let lease = lease_from(store.begin(key, fp, 1000, 60))
+    assert lease.lease_expires_at == 1060
+    let renewed = match store.renew(lease, 1050, 60) {
+        .Ok(v) => v,
+        .Err(m) => {
+            assert m == ""
+            lease.clone()
+        }
+    }
+    assert renewed.lease_expires_at == 1110
+    assert renewed.token == lease.token
+    assert renewed.fencing_token == lease.fencing_token
+    // A shorter heartbeat never shortens the deadline.
+    let again = match store.renew(renewed, 1055, 10) {
+        .Ok(v) => v,
+        .Err(_) => renewed.clone(),
+    }
+    assert again.lease_expires_at == 1110
+    // Past the original deadline the renewed claim still owns
+    // the key and can complete.
+    assert store.begin(key, fp, 1061, 60) is .Ok(.InProgress)
+    assert store.complete(again, "cs_4004", 1109, 3600) is .Ok(())
+    assert store.begin(key, fp, 1110, 60) is .Ok(.Replay("cs_4004"))
 }
 
 test "webhook sign and verify round trip" {
@@ -511,7 +726,7 @@ test "refund ledger caps cumulative refunds at the capture" {
             reason: "", status: .Pending, created_at: 0, idempotency_key: "",
         },
     }
-    assert ledger.add(first) is .Ok(())
+    assert ledger.add(first) is .Ok(.Added(_))
     // Pending refunds reserve their amount.
     assert ledger.reserved_total().minor == 2000
     assert ledger.refunded_total().minor == 0
@@ -527,7 +742,7 @@ test "refund ledger caps cumulative refunds at the capture" {
         .Ok(v) => v,
         .Err(_) => first.clone(),
     }
-    assert ledger.add(rest) is .Ok(())
+    assert ledger.add(rest) is .Ok(.Added(_))
     assert ledger.refundable_amount().minor == 0
     assert ledger.settle("ref_1", .Succeeded) is .Ok(())
     assert ledger.settle("ref_2", .Succeeded) is .Ok(())
@@ -553,15 +768,18 @@ test "refund ledger releases failed refunds and guards identity" {
             reason: "", status: .Pending, created_at: 0, idempotency_key: "",
         },
     }
-    assert ledger.add(refund) is .Ok(())
-    assert ledger.add(refund) is .Err(_)
-    let wrong_payment = match Refund.new("ref_9", "pay_other", usd(1), "", 2000, "") {
+    assert ledger.add(refund) is .Ok(.Added(_))
+    // Exact retry replays the recorded refund, reserving nothing.
+    assert ledger.add(refund) is .Ok(.Replay(_))
+    assert ledger.refunds().len() == 1
+    assert ledger.reserved_total().minor == 1000
+    let wrong_payment = match Refund.new("ref_9", "pay_other", usd(1), "", 2000, "refund_wrong_pay_key") {
         .Ok(v) => v,
         .Err(_) => refund.clone(),
     }
     assert ledger.add(wrong_payment) is .Err(_)
     let wrong_currency = match Refund.new(
-        "ref_9", "pay_1001", Money { minor: 1, currency: "EUR" }, "", 2000, "",
+        "ref_9", "pay_1001", Money { minor: 1, currency: "EUR" }, "", 2000, "refund_wrong_ccy_key",
     ) {
         .Ok(v) => v,
         .Err(_) => refund.clone(),
@@ -573,4 +791,105 @@ test "refund ledger releases failed refunds and guards identity" {
     assert !ledger.is_fully_refunded()
     assert RefundLedger.new("pay_1", usd(0)) is .Err(_)
     assert RefundLedger.new("", usd(100)) is .Err(_)
+}
+
+test "refund retry with same key and amount replays, never double reserves" {
+    let ledger = make_ledger(2999)
+    let first = make_refund("ref_1", 2000, "requested_by_customer", 2000, "refund_retry_key_1")
+    assert ledger.add(first) is .Ok(.Added(_))
+    assert ledger.reserved_total().minor == 2000
+    // Normal retry shape: fresh refund id, same key, same
+    // amount and reason, later timestamp.
+    let retry = make_refund("ref_2", 2000, "requested_by_customer", 2005, "refund_retry_key_1")
+    let outcome = ledger.add(retry)
+    assert outcome is .Ok(.Replay(_))
+    assert match outcome {
+        .Ok(o) => o.is_replay() && o.refund().id == "ref_1"
+            && o.name() == "replay",
+        .Err(_) => false,
+    }
+    assert ledger.refunds().len() == 1
+    assert ledger.reserved_total().minor == 2000
+    assert ledger.refundable_amount().minor == 999
+    // The recorded refund is recoverable by key and by id.
+    assert match ledger.refund_by_idempotency_key("refund_retry_key_1") {
+        .Some(r) => r.id == "ref_1",
+        .None => false,
+    }
+    assert ledger.refund_by_idempotency_key("refund_unknown_key") is .None
+    assert ledger.refund_by_idempotency_key("") is .None
+    assert match ledger.refund_by_id("ref_1") {
+        .Some(r) => r.idempotency_key == "refund_retry_key_1",
+        .None => false,
+    }
+    // Fingerprint ignores id and timestamp, covers the request.
+    assert refund_fingerprint(first) == refund_fingerprint(retry)
+    assert refund_fingerprint(first) != refund_fingerprint(
+        make_refund("ref_3", 2001, "requested_by_customer", 2000, "refund_retry_key_1"),
+    )
+}
+
+test "refund same key with a different request is a conflict" {
+    let ledger = make_ledger(2999)
+    let first = make_refund("ref_1", 1000, "requested_by_customer", 2000, "refund_conflict_key")
+    assert ledger.add(first) is .Ok(.Added(_))
+    // Different amount under the same key.
+    let diff_amount = make_refund("ref_2", 500, "requested_by_customer", 2001, "refund_conflict_key")
+    assert ledger.add(diff_amount) is .Err(_)
+    // Same amount, different reason under the same key.
+    let diff_reason = make_refund("ref_3", 1000, "duplicate_charge", 2001, "refund_conflict_key")
+    assert ledger.add(diff_reason) is .Err(_)
+    // Same refund id under a different key is still refused.
+    let diff_key = make_refund("ref_1", 1000, "requested_by_customer", 2001, "refund_other_key_1")
+    assert ledger.add(diff_key) is .Err(_)
+    assert ledger.refunds().len() == 1
+    assert ledger.reserved_total().minor == 1000
+}
+
+test "refund ledger requires an idempotency key" {
+    let ledger = make_ledger(1000)
+    let no_key = make_refund("ref_1", 100, "", 2000, "")
+    assert ledger.add(no_key) is .Err(_)
+    assert ledger.refunds().len() == 0
+    assert ledger.reserved_total().minor == 0
+    assert ledger.refundable_amount().minor == 1000
+}
+
+test "refund replay survives settlement and a consumed capture" {
+    let ledger = make_ledger(1000)
+    let first = make_refund("ref_1", 1000, "", 2000, "refund_full_retry_key")
+    assert ledger.add(first) is .Ok(.Added(_))
+    assert ledger.settle("ref_1", .Succeeded) is .Ok(())
+    assert ledger.refundable_amount().minor == 0
+    // Retry after full capture is consumed replays instead of
+    // hitting the refundable cap or reserving a second refund.
+    let retry = make_refund("ref_2", 1000, "", 3000, "refund_full_retry_key")
+    let outcome = ledger.add(retry)
+    assert outcome is .Ok(.Replay(_))
+    assert match outcome {
+        .Ok(o) => o.refund().id == "ref_1"
+            && o.refund().status is .Succeeded,
+        .Err(_) => false,
+    }
+    assert ledger.refunded_total().minor == 1000
+    assert ledger.refunds().len() == 1
+
+    // A failed refund also replays under its key: a genuinely
+    // new attempt must mint a new key, and then may reserve the
+    // freed amount.
+    let ledger2 = make_ledger(1000)
+    let attempt = make_refund("ref_1", 1000, "", 2000, "refund_failed_key_1")
+    assert ledger2.add(attempt) is .Ok(.Added(_))
+    assert ledger2.settle("ref_1", .Failed) is .Ok(())
+    let same_key = make_refund("ref_2", 1000, "", 2001, "refund_failed_key_1")
+    let replayed = ledger2.add(same_key)
+    assert replayed is .Ok(.Replay(_))
+    assert match replayed {
+        .Ok(o) => o.refund().status is .Failed,
+        .Err(_) => false,
+    }
+    assert ledger2.reserved_total().minor == 0
+    let new_key = make_refund("ref_2", 1000, "", 2002, "refund_failed_key_2")
+    assert ledger2.add(new_key) is .Ok(.Added(_))
+    assert ledger2.reserved_total().minor == 1000
 }

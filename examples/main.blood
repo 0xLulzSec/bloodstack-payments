@@ -44,11 +44,30 @@ pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
     std.sys.Stdio.write_out("session ${session.id}: ${session.amount_total.format()} (${session.status.name()})\n")?
     std.sys.Stdio.write_out("idempotency key: ${key}\n")?
 
-    let store = IdempotencyStore.new()
+    // In a real deployment the store secret comes from a secret
+    // manager; it keys the lease tokens that fence each claim.
+    let store = match IdempotencyStore.new(
+        "example-idempotency-secret-0123456789",
+    ) {
+        .Ok(v) => v,
+        .Err(m) => {
+            std.sys.Stdio.write_out("store error: ${m}\n")?
+            return
+        }
+    }
     let fingerprint = checkout_fingerprint(session)
     let first = store.begin(key, fingerprint, now, DEFAULT_IDEMPOTENCY_TTL_SECONDS)
     std.sys.Stdio.write_out("first attempt: ${decision_name(first)}\n")?
-    let completed = store.complete(key, session.id)
+    let lease = match first {
+        .Ok(.Started(v)) => v,
+        _ => {
+            std.sys.Stdio.write_out("claim was not started\n")?
+            return
+        }
+    }
+    let completed = store.complete(
+        lease, session.id, now + 5, DEFAULT_IDEMPOTENCY_TTL_SECONDS,
+    )
     if completed is .Err(m) {
         std.sys.Stdio.write_out("complete error: ${m}\n")?
     }
@@ -99,8 +118,11 @@ pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
     match refund_result {
         .Ok(refund) => {
             let added = ledger.add(refund)
-            if added is .Err(m) {
-                std.sys.Stdio.write_out("refund error: ${m}\n")?
+            match added {
+                .Ok(outcome) => std.sys.Stdio.write_out(
+                    "refund ${outcome.name()}: ${outcome.refund().id}\n",
+                )?,
+                .Err(m) => std.sys.Stdio.write_out("refund error: ${m}\n")?,
             }
             let settled = ledger.settle("ref_example_1", .Succeeded)
             if settled is .Err(m) {
@@ -121,6 +143,7 @@ pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
 fn decision_name(result: Result<IdempotencyDecision, str>) -> str {
     match result {
         .Ok(.Replay(ref)) => "replay of ${ref}",
+        .Ok(.Started(lease)) => "started (fencing token ${lease.fencing_token})",
         .Ok(decision) => decision.name(),
         .Err(m) => "error: ${m}",
     }

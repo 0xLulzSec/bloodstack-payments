@@ -170,19 +170,64 @@ derives the same key instead of starting a second operation.
 `fingerprint_fields` hashes length-prefixed fields, so field
 boundaries cannot be shifted to forge a collision.
 
+`IdempotencyStore.new(secret)` takes a secret of at least 32
+bytes from your secret manager. It keys the lease tokens below,
+so knowing a key and fingerprint is not enough to forge a
+lease. Rotating the secret invalidates outstanding leases (see
+recovery below); completed records still replay.
+
 `IdempotencyStore` models the claim lifecycle:
 
-| `begin(key, fingerprint, now, ttl)` outcome | Meaning |
+| `begin(key, fingerprint, now, lease_ttl)` outcome | Meaning |
 |---|---|
-| `Started` | this caller owns the operation |
+| `Started(lease)` | this caller owns the operation |
 | `Replay(result_ref)` | the same request already finished; return the recorded result |
-| `InProgress` | the same request is still being handled |
+| `InProgress` | the same request is claimed |
 | `Conflict` | the key was already used for a different request |
 
-`complete(key, result_ref)` records the outcome, `release(key)`
-drops an unfinished claim so a retry can start again, and
-`prune(now)` removes expired records. Fingerprints are compared
-in constant time.
+The lease returned with `Started` is the fencing token for the
+claim: it carries a generation that increases with every claim
+the store grants and is never reused, plus a token derived from
+the store secret, key, fingerprint, and generation. Treat it as
+a bearer credential and persist it with the operation.
+
+- `complete(lease, result_ref, now, retention_ttl)` records the
+  outcome. Only the lease holder may complete, only before the
+  lease deadline; the completed record then replays for the
+  retention window. Repeating the same completion inside
+  retention is harmless, a different result is refused.
+- `renew(lease, now, ttl)` is the heartbeat for long operations:
+  it extends the lease deadline (never shortens it) and returns
+  the updated lease. An expired lease cannot be revived.
+- `release(lease, now)` drops an unfinished claim so a retry can
+  start again. Only the holder may release, and completed
+  records are never released.
+- An in-progress claim is **never** taken over or pruned merely
+  because its lease deadline passed: `begin` keeps answering
+  `InProgress` (or `Conflict` for a different fingerprint),
+  because the original operation may still have run. The stale
+  holder can no longer complete, renew, or release.
+- `force_expire_claim(key, now)` is the explicit recovery path
+  for such a claim. Call it only after verifying with the
+  payment provider, by idempotency key, that the original
+  operation did not and will not execute; the next claim then
+  starts under a higher fencing token, which fences the stale
+  lease out of the store. Fencing protects the store, not the
+  provider: expiring a claim whose operation actually ran
+  reopens the door to a duplicate charge or refund.
+- `prune(now)` removes completed records past retention, and
+  nothing else. Only a completed record past retention is
+  treated as absent by `begin`.
+
+Fingerprints and lease token hashes are compared in constant
+time. Persisting this in a database means: a unique constraint
+on the key, claim/complete/renew/release as compare-and-swap
+updates guarded by the fencing generation and token hash,
+retention at least as long as the provider's retry window, a
+fencing generation counter persisted with the records and
+never reset (a reset counter plus the same secret would
+re-mint an old lease token), and no expiry job that deletes
+in-progress rows.
 
 ## Refunds
 
@@ -196,10 +241,25 @@ keep their outcome.
 - Pending and succeeded refunds reserve their amount, so
   `refundable_amount()` is the captured amount minus the
   reserved total.
+- `add(refund)` requires an idempotency key and returns
+  `RefundAddOutcome`: `Added(refund)` for a new reservation the
+  caller may execute, or `Replay(refund)` when the key was
+  already recorded with the same refund fingerprint (payment,
+  amount with currency, and reason; the refund id and timestamp
+  are excluded, so a retry that mints a fresh id still
+  replays). A replay reserves nothing again, whatever state the
+  recorded refund settled into, and it is answered before the
+  refundable cap, so retrying a refund that consumed the whole
+  capture still replays. The same key with a different
+  fingerprint is a conflict; a genuinely new attempt after a
+  failed refund must mint a new key.
 - Adding a refund beyond the refundable amount is refused, as
-  are a repeated refund id, a currency change, a refund for a
-  different payment, and an idempotency key reused for a
-  different amount.
+  are a repeated refund id under another key, a currency
+  change, a refund for a different payment, and a missing
+  idempotency key.
+- `refund_by_idempotency_key(key)` and `refund_by_id(id)`
+  recover the recorded refund, for example after a crash
+  between reserving and answering.
 - `settle(refund_id, outcome)` settles a ledger refund; failed
   and canceled refunds release their reservation.
 - `refunded_total()`, `reserved_total()`, and
@@ -213,7 +273,10 @@ keep their outcome.
 - The stores are in-memory reference semantics. Persist sessions,
   idempotency records, seen event ids, and refunds in your own
   database, with a uniqueness constraint on idempotency keys and
-  event ids so concurrent processes agree.
+  event ids so concurrent processes agree. For idempotency
+  records that also means compare-and-swap updates guarded by
+  the fencing generation and lease token hash, and no expiry
+  job that deletes in-progress claims (see Idempotency).
 - Time is explicit: callers pass unix seconds wherever a decision
   depends on it.
 - Amounts are bounded by signed 64-bit minor units; arithmetic
@@ -224,7 +287,7 @@ keep their outcome.
 
 ```bash
 blood check
-blood test    # 24 tests
+blood test    # 31 tests
 cd examples && blood run     # checkout, idempotency replay, webhook, refund example
 ```
 

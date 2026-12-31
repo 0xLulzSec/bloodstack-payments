@@ -19,7 +19,10 @@ namespace bloodstack_payments
 // - Idempotency keys: validation, deterministic derivation, request
 //   fingerprints, and an in-memory store that distinguishes a fresh
 //   attempt, a replay of a finished attempt, an attempt still in
-//   progress, and a key reused for a different request.
+//   progress, and a key reused for a different request. A fresh
+//   attempt carries a fenced lease: only its holder can complete,
+//   renew, or release the claim, and an in-progress claim is never
+//   taken over or pruned merely because its lease time passed.
 // - A refund model and a ledger that caps cumulative refunds at
 //   the captured amount.
 //
@@ -808,7 +811,7 @@ pub fn derive_idempotency_key(scope: str, fields: Vec<str>) -> Result<str, str> 
 }
 
 pub enum IdempotencyDecision {
-    Started
+    Started(IdempotencyLease)
     Replay(str)
     InProgress
     Conflict
@@ -816,11 +819,30 @@ pub enum IdempotencyDecision {
 
 pub fn IdempotencyDecision.name(decision: IdempotencyDecision) -> str {
     match decision {
-        .Started => "started",
+        .Started(_) => "started",
         .Replay(_) => "replay",
         .InProgress => "in_progress",
         .Conflict => "conflict",
     }
+}
+
+// Proof of ownership of one in-progress claim. `begin` returns it
+// only to the caller that won the claim; `complete`, `renew`, and
+// `release` all require it. The token is derived from the store
+// secret, the key, the request fingerprint, and a fencing
+// generation that increases with every claim this store grants and
+// is never reused, so a stale lease from an earlier claim can
+// never act on a later claim for the same key. Treat the lease as
+// a bearer credential: persist it with the operation, do not log
+// it, and do not hand it to another request. The record in the
+// store is authoritative for expiry; editing `lease_expires_at`
+// on this struct extends nothing.
+pub struct IdempotencyLease {
+    pub key: str
+    pub fingerprint: str
+    pub fencing_token: i64
+    pub token: str
+    pub lease_expires_at: i64
 }
 
 pub struct IdempotencyRecord {
@@ -829,21 +851,47 @@ pub struct IdempotencyRecord {
     pub result_ref: str
     pub completed: bool
     pub created_at: i64
+    // Retention deadline of a completed record; 0 while the claim
+    // is still in progress.
     pub expires_at: i64
+    // Deadline by which the lease holder must complete or renew.
+    // Passing it does not free the key: see `force_expire_claim`.
+    pub lease_expires_at: i64
+    fencing_token: i64
+    lease_token_hash: str
 }
 
 pub struct IdempotencyStore {
     records: Map<str, IdempotencyRecord>
+    secret: str
+    next_fencing_token: i64
 }
 
-pub fn IdempotencyStore.new() -> IdempotencyStore {
-    IdempotencyStore { records: Map.new<str, IdempotencyRecord>() }
+// The secret (at least 32 bytes, from your secret manager, never
+// hard-coded in a real deployment) keys the lease tokens, so
+// knowing an idempotency key and fingerprint is not enough to
+// forge a lease. Rotating the secret invalidates outstanding
+// leases: their holders can no longer complete, renew, or
+// release, and those claims must be recovered through
+// `force_expire_claim` after the lease deadline. Completed
+// records still replay after a rotation.
+pub fn IdempotencyStore.new(secret: str) -> Result<IdempotencyStore, str> {
+    if secret.len() < 32 || secret.len() > 255 || has_control(secret) {
+        return .Err("idempotency store secret must be 32-255 bytes without control characters")
+    }
+    .Ok(IdempotencyStore {
+        records: Map.new<str, IdempotencyRecord>(),
+        secret: secret.clone(),
+        next_fencing_token: 1,
+    })
 }
 
 pub fn IdempotencyStore.len(store: IdempotencyStore) -> u64 {
     store.records.len()
 }
 
+// The returned record never exposes the lease token or its hash
+// through a public field.
 pub fn IdempotencyStore.lookup(
     store: IdempotencyStore,
     key: str,
@@ -854,14 +902,79 @@ pub fn IdempotencyStore.lookup(
     }
 }
 
+fn lease_token_for(
+    secret: str,
+    key: str,
+    fingerprint: str,
+    fencing_token: i64,
+) -> str {
+    fingerprint_fields([
+        "idempotency-lease-v1",
+        secret.clone(),
+        key.clone(),
+        fingerprint.clone(),
+        "${fencing_token}",
+    ])
+}
+
+fn lease_token_hash(token: str) -> str {
+    fingerprint_fields(["idempotency-lease-hash-v1", token.clone()])
+}
+
+fn ttl_error(now: i64, ttl_seconds: i64) -> str {
+    if now < 0 { return "now must not be negative" }
+    if ttl_seconds <= 0 || ttl_seconds > 2592000 {
+        return "ttl_seconds must be between 1 and 2592000"
+    }
+    if now > I64_MAX - ttl_seconds { return "expiry overflows" }
+    ""
+}
+
+// True only when the lease is the exact lease this store granted
+// for the record: same key, fingerprint, fencing generation, and
+// token. Every field is compared before answering, and the
+// fingerprint and token hash are compared in constant time.
+fn lease_owns(record: IdempotencyRecord, lease: IdempotencyLease) -> bool {
+    let key_ok = record.key == lease.key
+    let fingerprint_ok = constant_time_eq_str(record.fingerprint, lease.fingerprint)
+    let generation_ok = record.fencing_token == lease.fencing_token
+    let token_ok = constant_time_eq_str(
+        record.lease_token_hash,
+        lease_token_hash(lease.token),
+    )
+    key_ok && fingerprint_ok && generation_ok && token_ok
+}
+
+fn claimed_record(
+    store: IdempotencyStore,
+    lease: IdempotencyLease,
+) -> Result<IdempotencyRecord, str> {
+    let existing = store.records.lookup(lease.key)
+    let record = match existing {
+        .Some(v) => v.clone(),
+        .None => return .Err("idempotency key is not claimed"),
+    }
+    if !lease_owns(record, lease) {
+        return .Err("idempotency lease does not own this claim")
+    }
+    .Ok(record)
+}
+
 // Claim a key for a request fingerprint. Outcomes:
-// - Started: this caller owns the operation and must complete or
-//   release the key.
-// - Replay(result_ref): the same request already finished; return
-//   the recorded result instead of repeating the operation.
-// - InProgress: the same request is still being handled.
+// - Started(lease): this caller owns the operation and must
+//   complete, renew, or release through that lease before its
+//   deadline.
+// - Replay(result_ref): the same request already finished inside
+//   its retention window; return the recorded result instead of
+//   repeating the operation.
+// - InProgress: the same request is claimed. This holds even
+//   after the lease deadline passes: an in-progress claim is
+//   never silently taken over, because the original operation
+//   may still have run. Recovery is the explicit, audited
+//   `force_expire_claim`.
 // - Conflict: the key was already used for a different request.
-// An expired record is treated as absent and claimed afresh.
+// Only a completed record past its retention deadline is treated
+// as absent and claimed afresh, under a higher fencing token.
 pub fn IdempotencyStore.begin(
     mut store: IdempotencyStore,
     key: str,
@@ -876,73 +989,189 @@ pub fn IdempotencyStore.begin(
         || has_control(fingerprint) {
         return .Err("fingerprint is invalid")
     }
-    if ttl_seconds <= 0 || ttl_seconds > 2592000 {
-        return .Err("ttl_seconds must be between 1 and 2592000")
-    }
+    let err = ttl_error(now, ttl_seconds)
+    if !err.is_empty() { return .Err(err) }
     let existing = store.records.lookup(key)
-    if existing is .Some(record) && now < record.expires_at {
-        if !constant_time_eq_str(record.fingerprint, fingerprint) {
-            return .Ok(.Conflict)
+    if existing is .Some(record) {
+        let reusable = record.completed && now >= record.expires_at
+        if !reusable {
+            if !constant_time_eq_str(record.fingerprint, fingerprint) {
+                return .Ok(.Conflict)
+            }
+            if record.completed {
+                return .Ok(.Replay(record.result_ref.clone()))
+            }
+            return .Ok(.InProgress)
         }
-        if record.completed {
-            return .Ok(.Replay(record.result_ref.clone()))
-        }
-        return .Ok(.InProgress)
     }
+    if store.next_fencing_token >= I64_MAX {
+        return .Err("idempotency fencing token space is exhausted")
+    }
+    let fencing_token = store.next_fencing_token
+    store.next_fencing_token = fencing_token + 1
+    let token = lease_token_for(store.secret, key, fingerprint, fencing_token)
+    let lease_expires_at = now + ttl_seconds
     store.records.insert(key.clone(), IdempotencyRecord {
         key: key.clone(),
         fingerprint: fingerprint.clone(),
         result_ref: "",
         completed: false,
         created_at: now,
-        expires_at: now + ttl_seconds,
+        expires_at: 0,
+        lease_expires_at: lease_expires_at,
+        fencing_token: fencing_token,
+        lease_token_hash: lease_token_hash(token),
     })
-    .Ok(.Started)
+    .Ok(.Started(IdempotencyLease {
+        key: key.clone(),
+        fingerprint: fingerprint.clone(),
+        fencing_token: fencing_token,
+        token: token,
+        lease_expires_at: lease_expires_at,
+    }))
 }
 
 // Record the finished operation's result reference under its key.
+// Only the lease holder may complete, only before the lease
+// deadline, and the completed record then replays for
+// `retention_ttl_seconds`. Repeating the same completion with
+// the same lease and result inside retention is harmless; a
+// different result, a foreign or stale lease, or completion
+// after the lease deadline is refused and records nothing.
 pub fn IdempotencyStore.complete(
     mut store: IdempotencyStore,
-    key: str,
+    lease: IdempotencyLease,
     result_ref: str,
+    now: i64,
+    retention_ttl_seconds: i64,
 ) -> Result<(), str> {
     let err = ref_error(result_ref, "result reference")
     if !err.is_empty() { return .Err(err) }
-    let existing = store.records.lookup(key)
-    if existing is .None {
-        return .Err("idempotency key is not claimed")
-    }
-    let record = match existing {
-        .Some(v) => v.clone(),
-        .None => return .Err("idempotency key is not claimed"),
+    let ttl_err = ttl_error(now, retention_ttl_seconds)
+    if !ttl_err.is_empty() { return .Err(ttl_err) }
+    let record = match claimed_record(store, lease) {
+        .Ok(v) => v,
+        .Err(m) => return .Err(m.clone()),
     }
     if record.completed {
+        if now >= record.expires_at {
+            return .Err("idempotency record retention has expired")
+        }
         if record.result_ref == result_ref { return .Ok(()) }
         return .Err("idempotency key already completed with another result")
     }
+    if now >= record.lease_expires_at {
+        return .Err("idempotency lease has expired")
+    }
     record.result_ref = result_ref.clone()
     record.completed = true
-    store.records.insert(key.clone(), record)
+    record.expires_at = now + retention_ttl_seconds
+    store.records.insert(record.key.clone(), record)
     .Ok(())
 }
 
-// Drop a claim whose operation failed before producing a result,
-// so a later retry with the same key can start again. Completed
-// records are kept.
-pub fn IdempotencyStore.release(mut store: IdempotencyStore, key: str) -> bool {
-    let existing = store.records.lookup(key)
-    if existing is .Some(record) && !record.completed {
-        store.records.remove(key)
-        return true
+// Heartbeat: extend the lease deadline to `now + ttl_seconds`
+// (never shorten it) and return the lease with the new deadline.
+// Only the holder may renew, and only before the current
+// deadline; an expired lease cannot be revived.
+pub fn IdempotencyStore.renew(
+    mut store: IdempotencyStore,
+    lease: IdempotencyLease,
+    now: i64,
+    ttl_seconds: i64,
+) -> Result<IdempotencyLease, str> {
+    let err = ttl_error(now, ttl_seconds)
+    if !err.is_empty() { return .Err(err) }
+    let record = match claimed_record(store, lease) {
+        .Ok(v) => v,
+        .Err(m) => return .Err(m.clone()),
     }
-    false
+    if record.completed {
+        return .Err("idempotency claim is already completed")
+    }
+    if now >= record.lease_expires_at {
+        return .Err("idempotency lease has expired")
+    }
+    if now + ttl_seconds > record.lease_expires_at {
+        record.lease_expires_at = now + ttl_seconds
+        store.records.insert(record.key.clone(), record.clone())
+    }
+    .Ok(IdempotencyLease {
+        key: lease.key.clone(),
+        fingerprint: lease.fingerprint.clone(),
+        fencing_token: lease.fencing_token,
+        token: lease.token.clone(),
+        lease_expires_at: record.lease_expires_at,
+    })
 }
 
-// Remove expired records; returns how many were removed.
+// Drop a claim whose operation failed before producing a result,
+// so a later retry with the same key can start again. Only the
+// lease holder may release, only before the lease deadline, and
+// completed records are never released.
+pub fn IdempotencyStore.release(
+    mut store: IdempotencyStore,
+    lease: IdempotencyLease,
+    now: i64,
+) -> Result<(), str> {
+    if now < 0 { return .Err("now must not be negative") }
+    let record = match claimed_record(store, lease) {
+        .Ok(v) => v,
+        .Err(m) => return .Err(m.clone()),
+    }
+    if record.completed {
+        return .Err("idempotency claim is already completed")
+    }
+    if now >= record.lease_expires_at {
+        return .Err("idempotency lease has expired")
+    }
+    store.records.remove(record.key)
+    .Ok(())
+}
+
+// Explicit recovery for a claim whose lease deadline passed
+// without completion: drops the in-progress record so the key
+// can be claimed again under a higher fencing token, which
+// fences out the stale lease. Returns false when there is no
+// in-progress claim to expire. This is the one dangerous
+// operation in the store: call it only after verifying with the
+// payment provider, by idempotency key, that the original
+// operation did not and will not execute. Expiring a claim whose
+// operation actually ran reopens the door to a duplicate charge
+// or refund; the fencing token protects the store, not the
+// provider.
+pub fn IdempotencyStore.force_expire_claim(
+    mut store: IdempotencyStore,
+    key: str,
+    now: i64,
+) -> Result<bool, str> {
+    if !is_valid_idempotency_key(key) {
+        return .Err("idempotency key must be 8-255 chars of [A-Za-z0-9._:-]")
+    }
+    if now < 0 { return .Err("now must not be negative") }
+    let existing = store.records.lookup(key)
+    if existing is .None { return .Ok(false) }
+    let record = match existing {
+        .Some(v) => v.clone(),
+        .None => return .Ok(false),
+    }
+    if record.completed { return .Ok(false) }
+    if now < record.lease_expires_at {
+        return .Err("idempotency lease has not expired")
+    }
+    store.records.remove(key)
+    .Ok(true)
+}
+
+// Remove completed records past their retention deadline;
+// returns how many were removed. In-progress claims are never
+// pruned, however old: see `force_expire_claim`.
 pub fn IdempotencyStore.prune(mut store: IdempotencyStore, now: i64) -> u64 {
     let expired = Vec.new<str>()
     store.records.for_each({ k, record =>
-        if now >= record.expires_at { expired.push(k.clone()) }
+        if record.completed && now >= record.expires_at {
+            expired.push(k.clone())
+        }
     })
     for key in expired { store.records.remove(key) }
     expired.len()
@@ -1372,6 +1601,50 @@ pub fn Refund.cancel(mut refund: Refund) -> Result<(), str> {
     .Ok(())
 }
 
+// Canonical fingerprint of the refund request itself: payment,
+// amount with currency, and reason. The refund id and creation
+// time are deliberately excluded, so a retry that mints a fresh
+// id still fingerprints as the same operation, while the same
+// idempotency key carrying a different amount, currency, reason,
+// or payment fingerprints as a conflict.
+pub fn refund_fingerprint(refund: Refund) -> str {
+    fingerprint_fields([
+        "refund",
+        refund.payment_ref.clone(),
+        normalize_currency(refund.amount.currency),
+        "${refund.amount.minor}",
+        refund.reason.trim(),
+    ])
+}
+
+// Outcome of `RefundLedger.add`. `Added` is a new reservation the
+// caller may now execute with the provider. `Replay` is the
+// refund an earlier attempt with the same idempotency key
+// already recorded: return it to the caller, but do not execute
+// anything again.
+pub enum RefundAddOutcome {
+    Added(Refund)
+    Replay(Refund)
+}
+
+pub fn RefundAddOutcome.name(outcome: RefundAddOutcome) -> str {
+    match outcome {
+        .Added(_) => "added",
+        .Replay(_) => "replay",
+    }
+}
+
+pub fn RefundAddOutcome.is_replay(outcome: RefundAddOutcome) -> bool {
+    outcome is .Replay(_)
+}
+
+pub fn RefundAddOutcome.refund(outcome: RefundAddOutcome) -> Refund {
+    match outcome {
+        .Added(refund) => refund.clone(),
+        .Replay(refund) => refund.clone(),
+    }
+}
+
 // Tracks every refund against one captured payment and refuses
 // any that would push the reserved total (pending + succeeded)
 // past the captured amount. Failed and canceled refunds release
@@ -1403,6 +1676,31 @@ pub fn RefundLedger.new(payment_ref: str, captured: Money) -> Result<RefundLedge
 
 pub fn RefundLedger.refunds(ledger: RefundLedger) -> Vec<Refund> {
     ledger.refunds.clone()
+}
+
+pub fn RefundLedger.refund_by_id(
+    ledger: RefundLedger,
+    refund_id: str,
+) -> Option<Refund> {
+    for refund in ledger.refunds {
+        if refund.id == refund_id { return .Some(refund.clone()) }
+    }
+    .None
+}
+
+// Recover the refund an idempotency key already recorded, for
+// example after a crash between reserving and answering.
+pub fn RefundLedger.refund_by_idempotency_key(
+    ledger: RefundLedger,
+    idempotency_key: str,
+) -> Option<Refund> {
+    if idempotency_key.is_empty() { return .None }
+    for refund in ledger.refunds {
+        if refund.idempotency_key == idempotency_key {
+            return .Some(refund.clone())
+        }
+    }
+    .None
 }
 
 fn ledger_total(ledger: RefundLedger, include_pending: bool) -> Money {
@@ -1437,13 +1735,28 @@ pub fn RefundLedger.is_fully_refunded(ledger: RefundLedger) -> bool {
     ledger.refunded_total().minor == ledger.captured.minor
 }
 
-// Add a pending refund. Rejects a different payment, a currency
-// change, a repeated refund id, an idempotency key already used
-// for a different amount, and any amount beyond what remains
-// refundable.
-pub fn RefundLedger.add(mut ledger: RefundLedger, refund: Refund) -> Result<(), str> {
+// Add a pending refund, idempotently. An idempotency key is
+// required: without one a retry is indistinguishable from a
+// second refund. If the key is already recorded with the same
+// refund fingerprint, the recorded refund is returned as
+// `Replay` and nothing is reserved again, whatever state that
+// refund settled into; a caller that wants a genuinely new
+// attempt after a failure must mint a new key. The same key with
+// a different fingerprint is a conflict. Also rejects a
+// different payment, a currency change, a repeated refund id
+// under another key, and any amount beyond what remains
+// refundable. The replay check runs before the refundable cap,
+// so retrying a refund that consumed the whole capture still
+// replays instead of erroring.
+pub fn RefundLedger.add(
+    mut ledger: RefundLedger,
+    refund: Refund,
+) -> Result<RefundAddOutcome, str> {
     let err = refund.validate()
     if !err.is_empty() { return .Err(err) }
+    if refund.idempotency_key.is_empty() {
+        return .Err("refund idempotency key is required")
+    }
     if refund.payment_ref != ledger.payment_ref {
         return .Err("refund belongs to a different payment")
     }
@@ -1454,20 +1767,21 @@ pub fn RefundLedger.add(mut ledger: RefundLedger, refund: Refund) -> Result<(), 
         return .Err("refund currency does not match the captured currency")
     }
     for existing in ledger.refunds {
+        if existing.idempotency_key == refund.idempotency_key {
+            if refund_fingerprint(existing) == refund_fingerprint(refund) {
+                return .Ok(.Replay(existing.clone()))
+            }
+            return .Err("idempotency key was used for a different refund")
+        }
         if existing.id == refund.id {
             return .Err("refund id is already in the ledger")
-        }
-        if !refund.idempotency_key.is_empty()
-            && existing.idempotency_key == refund.idempotency_key
-            && existing.amount.minor != refund.amount.minor {
-            return .Err("idempotency key was used for a different refund amount")
         }
     }
     if refund.amount.minor > ledger.refundable_amount().minor {
         return .Err("refund exceeds the refundable amount")
     }
     ledger.refunds.push(refund.clone())
-    .Ok(())
+    .Ok(.Added(refund.clone()))
 }
 
 // Settle a refund already in the ledger by id.
