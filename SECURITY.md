@@ -19,7 +19,7 @@ Report it privately. If this repository's GitHub private
 vulnerability reporting form is enabled (Security tab → Report a
 vulnerability), use it. Otherwise use the private contact below.
 
-> Private security contact: **TODO(owner)** — placeholder. The
+> Private security contact: **anonymous@rebirth666.com** — placeholder. The
 > owner must replace this line with a monitored private contact
 > route before the first public release; until then no private
 > contact route is claimed to exist, and that gap is a release
