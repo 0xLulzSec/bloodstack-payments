@@ -1,8 +1,8 @@
-/// Provider-agnostic payment core in pure Blood: integer-minor-unit Money, checkout sessions, HMAC webhook verification with a replay window, idempotency keys, and refunds.
+/// Provider-agnostic payment core in pure Blood: integer-minor-unit Money, checkout sessions, HMAC webhook verification with a replay window, idempotency keys, refunds, a durable file-backed store, and a loopback mock provider adapter.
 Package {
     name: "bloodstack_payments"
     version: "0.1.1"
     caps: []
-    test_caps: [.Random]
+    test_caps: [.Random, .Fs, .Net, .Env, .Clock, .Scheduler]
     deps: []
 }

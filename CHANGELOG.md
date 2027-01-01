@@ -5,6 +5,25 @@ The format follows Keep a Changelog, and versions follow semantic versioning.
 
 ## [Unreleased]
 
+- Persistent store + local provider adapter (P0): new
+  `persistent.blood` with a durable file-backed store (sibling
+  temp + fsync + atomic rename + directory fsync, per-record
+  SHA-256 checksums, count/whole-file trailer checksum,
+  fail-closed recovery from truncation/corruption, record and
+  byte caps), persistent idempotency claims and webhook event
+  claims (signature verify, replay/duplicate suppression across
+  reopen), and an HTTP/1.1 charge/refund adapter to a loopback
+  mock provider only (fixed 127.0.0.1, no TLS, no real
+  credential; bounded retries reusing the same Idempotency-Key,
+  4xx never retried, response size capped).
+  `provider_charge_idempotent`/`provider_refund_idempotent`
+  replay from disk without recharging. 11 adversarial tests
+  (corruption, crash leftovers, failed write, cap, webhook
+  signature/replay/tamper, mock retry/no-retry/malformed);
+  suite is 110 tests. `test_caps` now includes Fs/Net/Env/
+  Clock/Scheduler for the mock-server tests; library `caps`
+  stays `[]` (effects are caller-provided).
+
 - Audit hardening round (BLOODSTACK-PAYMENTS-01..08; breaking
   for inputs the old code silently accepted): https return
   URLs must now point at a public host -- IP literals are

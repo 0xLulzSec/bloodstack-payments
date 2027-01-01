@@ -1,0 +1,1165 @@
+namespace bloodstack_payments
+
+// Persistent store + local provider adapter (P0).
+//
+// The in-memory IdempotencyStore/EventStore in payments.blood are
+// reference semantics; this file is the durable version an
+// application can actually crash against:
+//
+// - One file, rewritten whole on every mutation through
+//   std.sys.Fs.write_durable with SyncMode.Stable: exclusive
+//   sibling temp file, write, fsync, close, atomic rename, then
+//   parent-directory fsync. A crash mid-write therefore leaves
+//   either the old file or the new file, never a torn one; a
+//   leftover temp sibling is ignored on open.
+// - Every record line carries a SHA-256 checksum over its
+//   canonical fields, and the trailer carries the record count
+//   plus a SHA-256 over every preceding byte. Open is
+//   fail-closed: truncation, a flipped byte, a bad checksum, a
+//   duplicate (kind, principal, key), an unknown kind/status,
+//   or a count/trailer mismatch refuses the whole file. Nothing
+//   is partially loaded and nothing is silently repaired,
+//   because guessing at payment state is how double charges
+//   happen. Restore from backup or start a new file explicitly.
+// - A mutation commits in memory only after the durable write
+//   succeeds, so a failed write leaves both the file and this
+//   store at the previous state.
+// - Caps are hard: file bytes, record count, provider response
+//   bytes, and retry attempts all fail closed instead of
+//   growing without bound. Nothing is evicted to make room.
+//
+// Provider adapter: HTTP/1.1 over std.sys.Net to a loopback
+// mock provider only. There is deliberately no host field --
+// the address is fixed to 127.0.0.1 -- so this adapter cannot
+// be pointed at a public endpoint, cannot do TLS, and holds no
+// real credential (the api_key is a mock bearer token sent to
+// the local mock). A production provider needs a TLS-capable
+// transport behind the same charge/refund/webhook shapes; that
+// is an honest limit of this file, not a hidden one. Retries
+// are bounded and always reuse the same Idempotency-Key, so a
+// retry after an ambiguous failure is deduplicated by the
+// provider instead of charging twice.
+
+pub const DEFAULT_PERSISTENT_MAX_RECORDS: u64 = 10000
+pub const MAX_PERSISTENT_MAX_RECORDS: u64 = 100000
+pub const MAX_PERSISTENT_STORE_BYTES: u64 = 16777216
+pub const MAX_PROVIDER_RESPONSE_BYTES: u64 = 65536
+pub const MAX_PROVIDER_ATTEMPTS: u64 = 5
+pub const MAX_PROVIDER_TIMEOUT_SECONDS: u64 = 30
+
+pub struct PersistentRecord {
+    pub kind: str
+    pub principal: str
+    pub key: str
+    pub fingerprint: str
+    pub result_ref: str
+    pub status: str
+    pub created_at: i64
+    pub expires_at: i64
+}
+
+pub struct PersistentStore {
+    path: str
+    max_records: u64
+    records: Vec<PersistentRecord>
+}
+
+pub enum PersistentDecision {
+    Started
+    Replay(str)
+    InProgress
+    Conflict
+}
+
+pub fn PersistentDecision.name(decision: PersistentDecision) -> str {
+    match decision {
+        .Started => "started",
+        .Replay(_) => "replay",
+        .InProgress => "in_progress",
+        .Conflict => "conflict",
+    }
+}
+
+pub enum PersistentWebhookDecision {
+    Claimed(WebhookEvent)
+    Duplicate
+    InProgress
+}
+
+pub fn PersistentWebhookDecision.name(
+    decision: PersistentWebhookDecision,
+) -> str {
+    match decision {
+        .Claimed(_) => "claimed",
+        .Duplicate => "duplicate",
+        .InProgress => "in_progress",
+    }
+}
+
+fn persistent_record_error(record: PersistentRecord) -> str {
+    if record.kind != "idem" && record.kind != "event" {
+        return "persistent record kind is invalid"
+    }
+    if record.status != "in_progress" && record.status != "completed" {
+        return "persistent record status is invalid"
+    }
+    let principal_err = ref_error(record.principal, "principal")
+    if !principal_err.is_empty() { return principal_err }
+    if record.kind == "idem" && !is_valid_idempotency_key(record.key) {
+        return "persistent idempotency key is invalid"
+    }
+    if record.kind == "event" && !is_valid_ref(record.key) {
+        return "persistent event id is invalid"
+    }
+    if record.fingerprint.is_empty() || record.fingerprint.len() > 255
+        || has_control(record.fingerprint) {
+        return "persistent fingerprint is invalid"
+    }
+    if record.status == "completed" && !is_valid_ref(record.result_ref) {
+        return "persistent result ref is invalid"
+    }
+    if record.status == "in_progress" && !record.result_ref.is_empty() {
+        return "persistent in-progress record must not carry a result"
+    }
+    if record.created_at < 0 { return "persistent created_at is invalid" }
+    if record.expires_at <= record.created_at
+        || record.expires_at - record.created_at > 2592000 {
+        return "persistent expires_at is invalid"
+    }
+    ""
+}
+
+fn persistent_record_checksum(record: PersistentRecord) -> str {
+    fingerprint_fields([
+        "persistent-record-v1",
+        record.kind.clone(),
+        record.principal.clone(),
+        record.key.clone(),
+        record.fingerprint.clone(),
+        record.result_ref.clone(),
+        record.status.clone(),
+        "${record.created_at}",
+        "${record.expires_at}",
+    ])
+}
+
+fn persistent_encode(records: Vec<PersistentRecord>) -> str {
+    let body = "bloodstack-payments-store-v1\n"
+    for record in records {
+        let line = "${hex_encode(bytes_of(record.kind))}\t${hex_encode(bytes_of(record.principal))}\t${hex_encode(bytes_of(record.key))}\t${hex_encode(bytes_of(record.fingerprint))}\t${hex_encode(bytes_of(record.result_ref))}\t${hex_encode(bytes_of(record.status))}\t${record.created_at}\t${record.expires_at}\t${persistent_record_checksum(record)}\n"
+        body.push(line)
+    }
+    let trailer = "end\t${records.len()}\t${sha256_hex(bytes_of(body))}\n"
+    body.push(trailer)
+    body.clone()
+}
+
+fn persistent_hex_field(text: str) -> Result<str, str> {
+    if text.len() > 510 || text.len() % 2 != 0 {
+        return .Err("persistent store field is corrupt")
+    }
+    // Only result_ref may be empty (in-progress); record
+    // validation below refuses an empty kind/principal/key/
+    // fingerprint/status. hex_decode itself refuses empty
+    // input by design, so handle that one case here.
+    if text.is_empty() { return .Ok("") }
+    let decoded = hex_decode(text)
+    if decoded is .Err(_) {
+        return .Err("persistent store field is corrupt")
+    }
+    let raw = match decoded { .Ok(v) => v, .Err(_) => [] }
+    let value = try { std.text.from_utf8(raw)? } catch {
+        std.Malformed => return .Err("persistent store field is corrupt")
+    }
+    .Ok(value.clone())
+}
+
+fn persistent_parse_i64(text: str) -> Result<i64, str> {
+    let value = try { std.num.parse_i64(text)? } catch {
+        std.Malformed => return .Err("persistent store number is corrupt"),
+        std.Overflow => return .Err("persistent store number is corrupt"),
+    }
+    // Reject non-canonical spellings ("+1", "01", " 1") so one
+    // state has exactly one encoding.
+    if "${value}" != text {
+        return .Err("persistent store number is corrupt")
+    }
+    .Ok(value)
+}
+
+fn persistent_decode(
+    text: str,
+    max_records: u64,
+) -> Result<Vec<PersistentRecord>, str> {
+    if text.is_empty() || text.len() > MAX_PERSISTENT_STORE_BYTES
+        || !text.ends_with("\n") || text.contains("\r") {
+        return .Err("persistent store file is corrupt")
+    }
+    let lines = text.lines()
+    if lines.len() < 2 || lines[0] != "bloodstack-payments-store-v1" {
+        return .Err("persistent store file is corrupt")
+    }
+    let trailer = lines[lines.len() - 1].split("\t")
+    if trailer.len() != 3 || trailer[0] != "end" {
+        return .Err("persistent store trailer is corrupt")
+    }
+    let count = persistent_parse_i64(trailer[1])
+    if count is .Err(m) { return .Err(m.clone()) }
+    let declared = match count { .Ok(v) => v, .Err(_) => -1 }
+    if declared < 0 || declared.to_u64() != lines.len() - 2
+        || declared.to_u64() > max_records {
+        return .Err("persistent store record count is corrupt")
+    }
+    let body = ""
+    let i: u64 = 0
+    loop {
+        if i >= lines.len() - 1 { break }
+        body.push("${lines[i]}\n")
+        i = i + 1
+    }
+    if !constant_time_eq_str(sha256_hex(bytes_of(body)), trailer[2]) {
+        return .Err("persistent store checksum mismatch")
+    }
+    let records = Vec.new<PersistentRecord>()
+    let seen = Map.new<str, bool>()
+    let j: u64 = 1
+    loop {
+        if j >= lines.len() - 1 { break }
+        let fields = lines[j].split("\t")
+        if fields.len() != 9 {
+            return .Err("persistent store record is corrupt")
+        }
+        let texts = Vec.new<str>()
+        let k: u64 = 0
+        loop {
+            if k >= 6 { break }
+            let field = persistent_hex_field(fields[k])
+            if field is .Err(m) { return .Err(m.clone()) }
+            let text_value = match field { .Ok(v) => v.clone(), .Err(_) => "" }
+            texts.push(text_value.clone())
+            k = k + 1
+        }
+        let created = persistent_parse_i64(fields[6])
+        if created is .Err(m) { return .Err(m.clone()) }
+        let expires = persistent_parse_i64(fields[7])
+        if expires is .Err(m) { return .Err(m.clone()) }
+        let record = PersistentRecord {
+            kind: texts[0].clone(),
+            principal: texts[1].clone(),
+            key: texts[2].clone(),
+            fingerprint: texts[3].clone(),
+            result_ref: texts[4].clone(),
+            status: texts[5].clone(),
+            created_at: match created { .Ok(v) => v, .Err(_) => -1 },
+            expires_at: match expires { .Ok(v) => v, .Err(_) => -1 },
+        }
+        let err = persistent_record_error(record)
+        if !err.is_empty() { return .Err(err) }
+        if !constant_time_eq_str(
+            persistent_record_checksum(record), fields[8],
+        ) {
+            return .Err("persistent store record checksum mismatch")
+        }
+        let identity = fingerprint_fields([
+            "persistent-identity-v1",
+            record.kind.clone(),
+            record.principal.clone(),
+            record.key.clone(),
+        ])
+        if seen.contains(identity) {
+            return .Err("persistent store holds a duplicate record")
+        }
+        seen.insert(identity, true)
+        records.push(record)
+        j = j + 1
+    }
+    .Ok(records)
+}
+
+fn persistent_path_error(path: str) -> str {
+    if path.is_empty() || path.len() > 1024 || has_control(path)
+        || path.ends_with("/") {
+        return "persistent store path is invalid"
+    }
+    ""
+}
+
+// Open (or, when the file does not exist yet, start) a store.
+// An existing file is read bounded and without following a
+// symlink, then fully verified; any corruption is an error and
+// no store is returned. The file is created by the first
+// successful mutation, not by open.
+pub fn PersistentStore.open_with_cap(
+    path: str,
+    max_records: u64,
+) -> Result<PersistentStore, str> needs { std.sys.Fs } {
+    let path_err = persistent_path_error(path)
+    if !path_err.is_empty() { return .Err(path_err) }
+    if max_records == 0 || max_records > MAX_PERSISTENT_MAX_RECORDS {
+        return .Err("persistent store record cap is invalid")
+    }
+    let exists = try { std.sys.Fs.exists(path)? } catch {
+        std.sys.IoError => return .Err("persistent store cannot be inspected"),
+    }
+    if !exists {
+        return .Ok(PersistentStore {
+            path: path.clone(),
+            max_records: max_records,
+            records: [],
+        })
+    }
+    let raw = try {
+        std.sys.Fs.read_regular_bounded_nofollow(
+            path, MAX_PERSISTENT_STORE_BYTES,
+        )?
+    } catch {
+        std.sys.IoError => return .Err("persistent store cannot be read"),
+    }
+    let text = try { raw.to_str()? } catch {
+        std.Malformed => return .Err("persistent store file is corrupt"),
+    }
+    let records = persistent_decode(text, max_records)
+    if records is .Err(m) { return .Err(m.clone()) }
+    .Ok(PersistentStore {
+        path: path.clone(),
+        max_records: max_records,
+        records: match records { .Ok(v) => v, .Err(_) => [] },
+    })
+}
+
+pub fn PersistentStore.open(
+    path: str,
+) -> Result<PersistentStore, str> needs { std.sys.Fs } {
+    PersistentStore.open_with_cap(path, DEFAULT_PERSISTENT_MAX_RECORDS)
+}
+
+pub fn PersistentStore.len(store: PersistentStore) -> u64 {
+    store.records.len()
+}
+
+pub fn PersistentStore.max_records(store: PersistentStore) -> u64 {
+    store.max_records
+}
+
+pub fn PersistentStore.lookup(
+    store: PersistentStore,
+    kind: str,
+    principal: str,
+    key: str,
+) -> Option<PersistentRecord> {
+    for record in store.records {
+        if record.kind == kind && record.principal == principal
+            && record.key == key {
+            return .Some(record.clone())
+        }
+    }
+    .None
+}
+
+fn persistent_commit(
+    mut store: PersistentStore,
+    move records: Vec<PersistentRecord>,
+) -> Result<(), str> needs { std.sys.Fs } {
+    if records.len() > store.max_records {
+        return .Err("persistent store is at its record cap")
+    }
+    let encoded = persistent_encode(records)
+    if encoded.len() > MAX_PERSISTENT_STORE_BYTES {
+        return .Err("persistent store file would exceed its byte cap")
+    }
+    try {
+        std.sys.Fs.write_durable(
+            store.path, bytes_of(encoded), .Stable,
+        )?
+    } catch {
+        std.sys.IoError => return .Err("persistent store write failed"),
+    }
+    store.records = records
+    .Ok(())
+}
+
+fn persistent_upsert(
+    mut store: PersistentStore,
+    record: PersistentRecord,
+) -> Result<(), str> needs { std.sys.Fs } {
+    let err = persistent_record_error(record)
+    if !err.is_empty() { return .Err(err) }
+    let records = Vec.new<PersistentRecord>()
+    let replaced = false
+    for existing in store.records {
+        if existing.kind == record.kind
+            && existing.principal == record.principal
+            && existing.key == record.key {
+            records.push(record.clone())
+            replaced = true
+        } else {
+            records.push(existing.clone())
+        }
+    }
+    if !replaced {
+        if records.len() >= store.max_records {
+            return .Err("persistent store is at its record cap")
+        }
+        records.push(record.clone())
+    }
+    persistent_commit(mut store, move records)
+}
+
+fn persistent_remove(
+    mut store: PersistentStore,
+    kind: str,
+    principal: str,
+    key: str,
+) -> Result<bool, str> needs { std.sys.Fs } {
+    let records = Vec.new<PersistentRecord>()
+    let removed = false
+    for existing in store.records {
+        if existing.kind == kind && existing.principal == principal
+            && existing.key == key {
+            removed = true
+        } else {
+            records.push(existing.clone())
+        }
+    }
+    if !removed { return .Ok(false) }
+    let committed = persistent_commit(mut store, move records)
+    if committed is .Err(m) { return .Err(m.clone()) }
+    .Ok(true)
+}
+
+// Claim an idempotency key durably before doing the work: the
+// in-progress record is on disk (fsynced) before Started is
+// returned, so a crash after this point replays as InProgress
+// after reopen instead of starting a second operation. An
+// in-progress claim is never taken over merely because its
+// lease deadline passed; recover it explicitly with
+// persistent_idempotency_force_expire, then retry under the
+// same key so the provider deduplicates.
+pub fn persistent_idempotency_begin(
+    mut store: PersistentStore,
+    principal: str,
+    key: str,
+    fingerprint: str,
+    now: i64,
+    lease_ttl_seconds: i64,
+) -> Result<PersistentDecision, str> needs { std.sys.Fs } {
+    let principal_err = ref_error(principal, "principal")
+    if !principal_err.is_empty() { return .Err(principal_err) }
+    if !is_valid_idempotency_key(key) {
+        return .Err("idempotency key must be 8-255 chars of [A-Za-z0-9._:-]")
+    }
+    if fingerprint.is_empty() || fingerprint.len() > 255
+        || has_control(fingerprint) {
+        return .Err("fingerprint is invalid")
+    }
+    let err = ttl_error(now, lease_ttl_seconds)
+    if !err.is_empty() { return .Err(err) }
+    let existing = store.lookup("idem", principal, key)
+    if existing is .Some(record) {
+        let reusable = record.status == "completed"
+            && now >= record.expires_at
+        if !reusable {
+            if !constant_time_eq_str(record.fingerprint, fingerprint) {
+                return .Ok(.Conflict)
+            }
+            if record.status == "completed" {
+                return .Ok(.Replay(record.result_ref.clone()))
+            }
+            return .Ok(.InProgress)
+        }
+    }
+    let written = persistent_upsert(mut store, PersistentRecord {
+        kind: "idem",
+        principal: principal.clone(),
+        key: key.clone(),
+        fingerprint: fingerprint.clone(),
+        result_ref: "",
+        status: "in_progress",
+        created_at: now,
+        expires_at: now + lease_ttl_seconds,
+    })
+    if written is .Err(m) { return .Err(m.clone()) }
+    .Ok(.Started)
+}
+
+pub fn persistent_idempotency_complete(
+    mut store: PersistentStore,
+    principal: str,
+    key: str,
+    fingerprint: str,
+    result_ref: str,
+    now: i64,
+    retention_ttl_seconds: i64,
+) -> Result<(), str> needs { std.sys.Fs } {
+    if !is_valid_ref(result_ref) {
+        return .Err("result ref must be 1-255 chars of [A-Za-z0-9._:-]")
+    }
+    let err = ttl_error(now, retention_ttl_seconds)
+    if !err.is_empty() { return .Err(err) }
+    let existing = store.lookup("idem", principal, key)
+    if existing is .None {
+        return .Err("idempotency key was never claimed")
+    }
+    let record = match existing {
+        .Some(v) => v.clone(),
+        .None => return .Err("idempotency key was never claimed"),
+    }
+    if !constant_time_eq_str(record.fingerprint, fingerprint) {
+        return .Err("idempotency key belongs to a different request")
+    }
+    if record.status == "completed" {
+        if record.result_ref == result_ref && now < record.expires_at {
+            return .Ok(())
+        }
+        return .Err("idempotency key already completed differently")
+    }
+    if now >= record.expires_at {
+        return .Err("idempotency lease has expired")
+    }
+    persistent_upsert(mut store, PersistentRecord {
+        kind: "idem",
+        principal: principal.clone(),
+        key: key.clone(),
+        fingerprint: fingerprint.clone(),
+        result_ref: result_ref.clone(),
+        status: "completed",
+        created_at: record.created_at,
+        expires_at: now + retention_ttl_seconds,
+    })
+}
+
+pub fn persistent_idempotency_release(
+    mut store: PersistentStore,
+    principal: str,
+    key: str,
+    fingerprint: str,
+) -> Result<bool, str> needs { std.sys.Fs } {
+    let existing = store.lookup("idem", principal, key)
+    if existing is .None { return .Ok(false) }
+    let record = match existing {
+        .Some(v) => v.clone(),
+        .None => return .Ok(false),
+    }
+    if record.status != "in_progress"
+        || !constant_time_eq_str(record.fingerprint, fingerprint) {
+        return .Err("idempotency claim is not releasable by this request")
+    }
+    persistent_remove(mut store, "idem", principal, key)
+}
+
+pub fn persistent_idempotency_force_expire(
+    mut store: PersistentStore,
+    principal: str,
+    key: str,
+    now: i64,
+) -> Result<bool, str> needs { std.sys.Fs } {
+    if now < 0 { return .Err("now must not be negative") }
+    let existing = store.lookup("idem", principal, key)
+    if existing is .None { return .Ok(false) }
+    let record = match existing {
+        .Some(v) => v.clone(),
+        .None => return .Ok(false),
+    }
+    if record.status == "completed" { return .Ok(false) }
+    if now < record.expires_at {
+        return .Err("idempotency lease has not expired")
+    }
+    persistent_remove(mut store, "idem", principal, key)
+}
+
+// Verify a provider webhook delivery (HMAC signature, replay
+// window, strict duplicate-key JSON, creation freshness) and
+// claim its event id durably before the handler runs. A
+// redelivery of a completed event answers Duplicate, one still
+// being handled answers InProgress, and the same id with a
+// different payload is an error, never a silent duplicate. A
+// claim whose lease expired without completion (handler
+// crashed) may be taken over by a redelivery.
+pub fn persistent_webhook_handle(
+    mut store: PersistentStore,
+    principal: str,
+    secret: str,
+    header: str,
+    payload: str,
+    now: i64,
+    tolerance_seconds: i64,
+    lease_ttl_seconds: i64,
+) -> Result<PersistentWebhookDecision, str> needs { std.sys.Fs } {
+    let principal_err = ref_error(principal, "principal")
+    if !principal_err.is_empty() { return .Err(principal_err) }
+    let err = ttl_error(now, lease_ttl_seconds)
+    if !err.is_empty() { return .Err(err) }
+    let verified = verify_webhook(
+        secret, header, payload, now, tolerance_seconds,
+    )
+    if verified is .Err(m) { return .Err(m.clone()) }
+    let signed_at = match verified { .Ok(v) => v, .Err(_) => 0 }
+    let parsed = parse_verified_webhook_event_strict(
+        payload, signed_at, DEFAULT_IDEMPOTENCY_TTL_SECONDS,
+    )
+    if parsed is .Err(m) { return .Err(m.clone()) }
+    let event = match parsed {
+        .Ok(v) => v.clone(),
+        .Err(_) => return .Err("webhook payload is invalid"),
+    }
+    let hash = webhook_event_hash(event)
+    let existing = store.lookup("event", principal, event.id)
+    if existing is .Some(record) {
+        let reusable = record.status == "completed"
+            && now >= record.expires_at
+        let takeover = record.status == "in_progress"
+            && now >= record.expires_at
+        if !reusable && !takeover {
+            if !constant_time_eq_str(record.fingerprint, hash) {
+                return .Err(
+                    "event id was already seen with a different payload",
+                )
+            }
+            if record.status == "completed" {
+                return .Ok(.Duplicate)
+            }
+            return .Ok(.InProgress)
+        }
+        if takeover
+            && !constant_time_eq_str(record.fingerprint, hash) {
+            return .Err(
+                "event id was already seen with a different payload",
+            )
+        }
+    }
+    let written = persistent_upsert(mut store, PersistentRecord {
+        kind: "event",
+        principal: principal.clone(),
+        key: event.id.clone(),
+        fingerprint: hash,
+        result_ref: "",
+        status: "in_progress",
+        created_at: now,
+        expires_at: now + lease_ttl_seconds,
+    })
+    if written is .Err(m) { return .Err(m.clone()) }
+    .Ok(.Claimed(event))
+}
+
+pub fn persistent_webhook_complete(
+    mut store: PersistentStore,
+    principal: str,
+    event: WebhookEvent,
+    now: i64,
+    retention_ttl_seconds: i64,
+) -> Result<(), str> needs { std.sys.Fs } {
+    let err = ttl_error(now, retention_ttl_seconds)
+    if !err.is_empty() { return .Err(err) }
+    let hash = webhook_event_hash(event)
+    let existing = store.lookup("event", principal, event.id)
+    if existing is .None {
+        return .Err("webhook event was never claimed")
+    }
+    let record = match existing {
+        .Some(v) => v.clone(),
+        .None => return .Err("webhook event was never claimed"),
+    }
+    if !constant_time_eq_str(record.fingerprint, hash) {
+        return .Err("event id was already seen with a different payload")
+    }
+    if record.status == "completed" {
+        if now < record.expires_at { return .Ok(()) }
+        return .Err("webhook event retention has expired")
+    }
+    if now >= record.expires_at {
+        return .Err("webhook event lease has expired")
+    }
+    persistent_upsert(mut store, PersistentRecord {
+        kind: "event",
+        principal: principal.clone(),
+        key: event.id.clone(),
+        fingerprint: hash,
+        result_ref: event.id.clone(),
+        status: "completed",
+        created_at: record.created_at,
+        expires_at: now + retention_ttl_seconds,
+    })
+}
+
+pub fn persistent_webhook_release(
+    mut store: PersistentStore,
+    principal: str,
+    event: WebhookEvent,
+) -> Result<bool, str> needs { std.sys.Fs } {
+    let hash = webhook_event_hash(event)
+    let existing = store.lookup("event", principal, event.id)
+    if existing is .None { return .Ok(false) }
+    let record = match existing {
+        .Some(v) => v.clone(),
+        .None => return .Ok(false),
+    }
+    if record.status != "in_progress"
+        || !constant_time_eq_str(record.fingerprint, hash) {
+        return .Err("webhook claim is not releasable by this event")
+    }
+    persistent_remove(mut store, "event", principal, event.id)
+}
+
+// ---------- local mock provider adapter ----------
+
+pub struct ProviderConfig {
+    pub port: u16
+    pub api_key: str
+    pub max_attempts: u64
+    pub timeout_seconds: u64
+}
+
+pub struct ProviderResult {
+    pub provider_ref: str
+    pub status: str
+    pub attempts: u64
+}
+
+pub struct ProviderFailure {
+    pub retryable: bool
+    pub message: str
+}
+
+fn provider_config_error(config: ProviderConfig) -> str {
+    if config.port == 0 { return "provider port must not be zero" }
+    if config.api_key.len() < 8 || config.api_key.len() > 255
+        || has_control(config.api_key) || config.api_key.contains(" ") {
+        return "provider api key is invalid"
+    }
+    if config.max_attempts == 0
+        || config.max_attempts > MAX_PROVIDER_ATTEMPTS {
+        return "provider max_attempts must be between 1 and 5"
+    }
+    if config.timeout_seconds == 0
+        || config.timeout_seconds > MAX_PROVIDER_TIMEOUT_SECONDS {
+        return "provider timeout_seconds must be between 1 and 30"
+    }
+    ""
+}
+
+fn provider_json_string(body: str, field: str) -> Option<str> {
+    let cursor = std.json.Cursor.new(bytes_of(body))
+    let value = (try cursor.opt_str(field)).ok() ?? .None
+    value
+}
+
+fn provider_response_complete(raw: str) -> bool {
+    let split_at = try { raw.find("\r\n\r\n")? } catch {
+        std.NotFound => return false,
+    }
+    let head = raw[0..split_at]
+    let declared = provider_content_length(head)
+    if declared is .None { return false }
+    let length = declared ?? 0
+    raw.len() - (split_at + 4) >= length
+}
+
+fn provider_content_length(head: str) -> Option<u64> {
+    for line in head.lines() {
+        let lowered = lower_ascii(line)
+        if lowered.starts_with("content-length:") {
+            let value = line[15..line.len()].trim()
+            let parsed = try { std.num.parse_u64(value)? } catch {
+                std.Malformed => return .None,
+                std.Overflow => return .None,
+            }
+            if "${parsed}" != value { return .None }
+            return .Some(parsed)
+        }
+    }
+    .None
+}
+
+fn provider_parse_response(
+    raw: str,
+    attempts: u64,
+) -> Result<ProviderResult, ProviderFailure> {
+    let split_at = try { raw.find("\r\n\r\n")? } catch {
+        std.NotFound => return .Err(ProviderFailure {
+            retryable: true,
+            message: "provider response was malformed",
+        }),
+    }
+    let head = raw[0..split_at]
+    let body = raw[split_at + 4..raw.len()]
+    let lines = head.lines()
+    if lines.is_empty() {
+        return .Err(ProviderFailure {
+            retryable: true,
+            message: "provider response was malformed",
+        })
+    }
+    let status_parts = lines[0].split(" ")
+    if status_parts.len() < 2
+        || (status_parts[0] != "HTTP/1.1" && status_parts[0] != "HTTP/1.0") {
+        return .Err(ProviderFailure {
+            retryable: true,
+            message: "provider response was malformed",
+        })
+    }
+    let status = persistent_parse_i64(status_parts[1])
+    if status is .Err(_) {
+        return .Err(ProviderFailure {
+            retryable: true,
+            message: "provider response was malformed",
+        })
+    }
+    let code = match status { .Ok(v) => v, .Err(_) => 0 }
+    if code < 100 || code > 599 {
+        return .Err(ProviderFailure {
+            retryable: true,
+            message: "provider response was malformed",
+        })
+    }
+    for line in lines {
+        if lower_ascii(line).starts_with("transfer-encoding:") {
+            return .Err(ProviderFailure {
+                retryable: false,
+                message: "provider response used unsupported framing",
+            })
+        }
+    }
+    let declared = provider_content_length(head)
+    if declared is .None || (declared ?? 0) != body.len()
+        || body.len() > MAX_PROVIDER_RESPONSE_BYTES {
+        return .Err(ProviderFailure {
+            retryable: true,
+            message: "provider response length was invalid",
+        })
+    }
+    if code == 429 || code == 500 || code == 502 || code == 503
+        || code == 504 {
+        return .Err(ProviderFailure {
+            retryable: true,
+            message: "provider temporarily unavailable (status ${code})",
+        })
+    }
+    if code < 200 || code >= 300 {
+        return .Err(ProviderFailure {
+            retryable: false,
+            message: "provider rejected the request (status ${code})",
+        })
+    }
+    let valid = validate_json_no_duplicate_keys(body)
+    if valid is .Err(_) {
+        return .Err(ProviderFailure {
+            retryable: true,
+            message: "provider response was malformed",
+        })
+    }
+    let provider_ref = provider_json_string(body, "id")
+    let status_text = provider_json_string(body, "status")
+    if provider_ref is .None || status_text is .None {
+        return .Err(ProviderFailure {
+            retryable: true,
+            message: "provider response was malformed",
+        })
+    }
+    let ref_value = provider_ref ?? ""
+    let status_value = status_text ?? ""
+    if !is_valid_ref(ref_value) || !is_valid_ref(status_value) {
+        return .Err(ProviderFailure {
+            retryable: true,
+            message: "provider response was malformed",
+        })
+    }
+    if status_value != "succeeded" {
+        return .Err(ProviderFailure {
+            retryable: false,
+            message: "provider did not succeed (status ${status_value})",
+        })
+    }
+    .Ok(ProviderResult {
+        provider_ref: ref_value.clone(),
+        status: status_value.clone(),
+        attempts: attempts,
+    })
+}
+
+fn provider_post_once(
+    config: ProviderConfig,
+    path: str,
+    body: str,
+    idempotency_key: str,
+    attempts: u64,
+) -> Result<ProviderResult, ProviderFailure> needs {
+    std.sys.Net, std.sys.Clock
+} {
+    let client = try {
+        std.sys.Net.connect(
+            std.sys.SocketAddr.localhost(config.port), .None,
+        )?
+    } catch {
+        std.sys.IoError => return .Err(ProviderFailure {
+            retryable: true,
+            message: "provider connection failed",
+        }),
+    }
+    defer std.sys.Net.close_quiet(move client)
+    let request = "POST ${path} HTTP/1.1\r\nHost: 127.0.0.1:${config.port}\r\nAuthorization: Bearer ${config.api_key}\r\nIdempotency-Key: ${idempotency_key}\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n${body}"
+    try { std.sys.Net.send(client, bytes_of(request))? } catch {
+        std.sys.IoError => return .Err(ProviderFailure {
+            retryable: true,
+            message: "provider request failed",
+        }),
+    }
+    try { std.sys.Net.set_nonblocking(client, true)? } catch {
+        std.sys.IoError => return .Err(ProviderFailure {
+            retryable: true,
+            message: "provider request failed",
+        }),
+    }
+    let buf = std.bytes.Bytes.new()
+    let waited_ms: u64 = 0
+    loop {
+        let received = try {
+            std.sys.Net.recv_upto(client, mut buf, 8192)?
+        } catch {
+            std.sys.IoError => {
+                if waited_ms >= config.timeout_seconds * 1000 {
+                    return .Err(ProviderFailure {
+                        retryable: true,
+                        message: "provider response timed out",
+                    })
+                }
+                std.time.sleep(std.time.millis(5))
+                waited_ms = waited_ms + 5
+                continue
+            },
+        }
+        if buf.len() > MAX_PROVIDER_RESPONSE_BYTES + 8192 {
+            return .Err(ProviderFailure {
+                retryable: false,
+                message: "provider response was too large",
+            })
+        }
+        if received == 0 { break }
+        let snapshot = try { buf.to_str()? } catch {
+            std.Malformed => return .Err(ProviderFailure {
+                retryable: true,
+                message: "provider response was malformed",
+            }),
+        }
+        if provider_response_complete(snapshot) { break }
+    }
+    let raw = try { buf.to_str()? } catch {
+        std.Malformed => return .Err(ProviderFailure {
+            retryable: true,
+            message: "provider response was malformed",
+        }),
+    }
+    provider_parse_response(raw, attempts)
+}
+
+fn provider_post(
+    config: ProviderConfig,
+    path: str,
+    body: str,
+    idempotency_key: str,
+) -> Result<ProviderResult, str> needs { std.sys.Net, std.sys.Clock } {
+    let config_err = provider_config_error(config)
+    if !config_err.is_empty() { return .Err(config_err) }
+    if !is_valid_idempotency_key(idempotency_key) {
+        return .Err("idempotency key must be 8-255 chars of [A-Za-z0-9._:-]")
+    }
+    let attempt: u64 = 1
+    loop {
+        let result = provider_post_once(
+            config, path, body, idempotency_key, attempt,
+        )
+        if result is .Ok(v) { return .Ok(v.clone()) }
+        let failure = match result {
+            .Ok(_) => ProviderFailure { retryable: false, message: "" },
+            .Err(f) => f.clone(),
+        }
+        if !failure.retryable || attempt >= config.max_attempts {
+            return .Err(
+                "${failure.message} after ${attempt} attempt(s)",
+            )
+        }
+        std.time.sleep(std.time.millis((attempt * 10).to_i64()))
+        attempt = attempt + 1
+    }
+}
+
+fn provider_amount_error(amount: Money) -> str {
+    if amount.minor <= 0 { return "amount must be positive" }
+    if !is_valid_currency(amount.currency) {
+        return "amount currency is invalid"
+    }
+    ""
+}
+
+// Charge through the local mock provider. The same
+// idempotency key is sent on every bounded retry.
+pub fn provider_charge(
+    config: ProviderConfig,
+    amount: Money,
+    idempotency_key: str,
+) -> Result<ProviderResult, str> needs { std.sys.Net, std.sys.Clock } {
+    let amount_err = provider_amount_error(amount)
+    if !amount_err.is_empty() { return .Err(amount_err) }
+    let body = "{\"amount_minor\":${amount.minor},\"currency\":\"${amount.currency}\",\"idempotency_key\":\"${idempotency_key}\"}"
+    provider_post(config, "/v1/charges", body, idempotency_key)
+}
+
+pub fn provider_refund(
+    config: ProviderConfig,
+    payment_ref: str,
+    amount: Money,
+    idempotency_key: str,
+) -> Result<ProviderResult, str> needs { std.sys.Net, std.sys.Clock } {
+    if !is_valid_ref(payment_ref) {
+        return .Err("payment ref must be 1-255 chars of [A-Za-z0-9._:-]")
+    }
+    let amount_err = provider_amount_error(amount)
+    if !amount_err.is_empty() { return .Err(amount_err) }
+    let body = "{\"payment_ref\":\"${payment_ref}\",\"amount_minor\":${amount.minor},\"currency\":\"${amount.currency}\",\"idempotency_key\":\"${idempotency_key}\"}"
+    provider_post(config, "/v1/refunds", body, idempotency_key)
+}
+
+// Durable claim -> provider charge -> durable completion. A
+// replay answers from disk without touching the provider; a
+// provider failure releases the claim so the caller may retry;
+// a completion-write failure leaves the claim in progress (the
+// charge may exist at the provider), so recovery is
+// force-expire plus retry under the same key, which the
+// provider deduplicates -- never a fresh key.
+pub fn provider_charge_idempotent(
+    mut store: PersistentStore,
+    config: ProviderConfig,
+    principal: str,
+    amount: Money,
+    idempotency_key: str,
+    now: i64,
+    lease_ttl_seconds: i64,
+    retention_ttl_seconds: i64,
+) -> Result<ProviderResult, str> needs {
+    std.sys.Fs, std.sys.Net, std.sys.Clock
+} {
+    let amount_err = provider_amount_error(amount)
+    if !amount_err.is_empty() { return .Err(amount_err) }
+    let fingerprint = fingerprint_fields([
+        "provider-charge-v1",
+        principal.clone(),
+        "${amount.minor}",
+        amount.currency.clone(),
+    ])
+    let begun = persistent_idempotency_begin(
+        mut store, principal, idempotency_key, fingerprint, now,
+        lease_ttl_seconds,
+    )
+    if begun is .Err(m) { return .Err(m.clone()) }
+    match begun {
+        .Ok(.Replay(ref_value)) => return .Ok(ProviderResult {
+            provider_ref: ref_value.clone(),
+            status: "succeeded",
+            attempts: 0,
+        }),
+        .Ok(.InProgress) => return .Err(
+            "charge is already in progress for this idempotency key",
+        ),
+        .Ok(.Conflict) => return .Err(
+            "idempotency key belongs to a different request",
+        ),
+        .Ok(.Started) => {},
+        .Err(_) => return .Err("charge claim failed"),
+    }
+    let charged = provider_charge(config, amount, idempotency_key)
+    if charged is .Err(m) {
+        let released = persistent_idempotency_release(
+            mut store, principal, idempotency_key, fingerprint,
+        )
+        if released is .Err(release_err) {
+            return .Err("${m}; claim release also failed: ${release_err}")
+        }
+        return .Err(m.clone())
+    }
+    let result = match charged {
+        .Ok(v) => v.clone(),
+        .Err(_) => return .Err("charge failed"),
+    }
+    let completed = persistent_idempotency_complete(
+        mut store, principal, idempotency_key, fingerprint,
+        result.provider_ref, now, retention_ttl_seconds,
+    )
+    if completed is .Err(m) {
+        return .Err(
+            "charge succeeded at provider but completion was not persisted: ${m}",
+        )
+    }
+    .Ok(result)
+}
+
+pub fn provider_refund_idempotent(
+    mut store: PersistentStore,
+    config: ProviderConfig,
+    principal: str,
+    payment_ref: str,
+    amount: Money,
+    idempotency_key: str,
+    now: i64,
+    lease_ttl_seconds: i64,
+    retention_ttl_seconds: i64,
+) -> Result<ProviderResult, str> needs {
+    std.sys.Fs, std.sys.Net, std.sys.Clock
+} {
+    if !is_valid_ref(payment_ref) {
+        return .Err("payment ref must be 1-255 chars of [A-Za-z0-9._:-]")
+    }
+    let amount_err = provider_amount_error(amount)
+    if !amount_err.is_empty() { return .Err(amount_err) }
+    let fingerprint = fingerprint_fields([
+        "provider-refund-v1",
+        principal.clone(),
+        payment_ref.clone(),
+        "${amount.minor}",
+        amount.currency.clone(),
+    ])
+    let begun = persistent_idempotency_begin(
+        mut store, principal, idempotency_key, fingerprint, now,
+        lease_ttl_seconds,
+    )
+    if begun is .Err(m) { return .Err(m.clone()) }
+    match begun {
+        .Ok(.Replay(ref_value)) => return .Ok(ProviderResult {
+            provider_ref: ref_value.clone(),
+            status: "succeeded",
+            attempts: 0,
+        }),
+        .Ok(.InProgress) => return .Err(
+            "refund is already in progress for this idempotency key",
+        ),
+        .Ok(.Conflict) => return .Err(
+            "idempotency key belongs to a different request",
+        ),
+        .Ok(.Started) => {},
+        .Err(_) => return .Err("refund claim failed"),
+    }
+    let refunded = provider_refund(
+        config, payment_ref, amount, idempotency_key,
+    )
+    if refunded is .Err(m) {
+        let released = persistent_idempotency_release(
+            mut store, principal, idempotency_key, fingerprint,
+        )
+        if released is .Err(release_err) {
+            return .Err("${m}; claim release also failed: ${release_err}")
+        }
+        return .Err(m.clone())
+    }
+    let result = match refunded {
+        .Ok(v) => v.clone(),
+        .Err(_) => return .Err("refund failed"),
+    }
+    let completed = persistent_idempotency_complete(
+        mut store, principal, idempotency_key, fingerprint,
+        result.provider_ref, now, retention_ttl_seconds,
+    )
+    if completed is .Err(m) {
+        return .Err(
+            "refund succeeded at provider but completion was not persisted: ${m}",
+        )
+    }
+    .Ok(result)
+}

@@ -1,0 +1,655 @@
+namespace bloodstack_payments
+
+fn ptest_open(path: str) -> PersistentStore needs { std.sys.Fs } {
+    match PersistentStore.open(path) {
+        .Ok(v) => v.clone(),
+        .Err(m) => {
+            assert m == ""
+            PersistentStore { path: path.clone(), max_records: 1, records: [] }
+        }
+    }
+}
+
+fn ptest_open_cap(path: str, cap: u64) -> PersistentStore needs {
+    std.sys.Fs
+} {
+    match PersistentStore.open_with_cap(path, cap) {
+        .Ok(v) => v.clone(),
+        .Err(m) => {
+            assert m == ""
+            PersistentStore { path: path.clone(), max_records: 1, records: [] }
+        }
+    }
+}
+
+fn ptest_write(path: str, text: str) needs { std.sys.Fs } {
+    let written = try {
+        std.sys.Fs.write_durable(path, bytes_of(text), .Stable)?
+    } catch {
+        std.sys.IoError => {
+            assert false
+            return
+        }
+    }
+    assert written == ()
+}
+
+fn ptest_read(path: str) -> str needs { std.sys.Fs } {
+    let raw = try {
+        std.sys.Fs.read_regular_bounded_nofollow(path, 16777216)?
+    } catch {
+        std.sys.IoError => {
+            assert false
+            return ""
+        }
+    }
+    let text = try { raw.to_str()? } catch {
+        std.Malformed => {
+            assert false
+            return ""
+        }
+    }
+    text.clone()
+}
+
+fn ptest_decision(
+    result: Result<PersistentDecision, str>,
+) -> str {
+    match result {
+        .Ok(.Replay(ref_value)) => "replay:${ref_value}",
+        .Ok(decision) => decision.name(),
+        .Err(m) => "error:${m}",
+    }
+}
+
+fn ptest_count(haystack: str, needle: str) -> u64 {
+    let count: u64 = 0
+    let at: u64 = 0
+    loop {
+        let found = try { haystack.find_from(needle, at)? } catch {
+            std.NotFound => return count,
+        }
+        count = count + 1
+        at = found + needle.len()
+    }
+}
+
+fn ptest_http(status: str, body: str) -> str {
+    "HTTP/1.1 ${status}\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n${body}"
+}
+
+fn ptest_serve_one(
+    listener: std.os.Fd,
+    response: str,
+) -> str needs { std.sys.Net } {
+    let conn = try { std.sys.Net.accept(listener)? } catch {
+        std.sys.IoError => return "accept-error"
+    }
+    defer std.sys.Net.close_quiet(move conn)
+    let buf = std.bytes.Bytes.new()
+    loop {
+        let received = try {
+            std.sys.Net.recv_upto(conn, mut buf, 8192)?
+        } catch {
+            std.sys.IoError => return "recv-error",
+        }
+        if received == 0 { break }
+        let snapshot = try { buf.to_str()? } catch {
+            std.Malformed => return "malformed-request",
+        }
+        if provider_response_complete(snapshot) { break }
+        if buf.len() > 65536 { break }
+    }
+    let request = try { buf.to_str()? } catch {
+        std.Malformed => return "malformed-request",
+    }
+    try { std.sys.Net.send(conn, bytes_of(response))? } catch {
+        std.sys.IoError => return "send-error",
+    }
+    request.clone()
+}
+
+fn ptest_serve(
+    listener: std.os.Fd,
+    responses: Vec<str>,
+) -> str needs { std.sys.Net } {
+    let joined = ""
+    for response in responses {
+        let request = ptest_serve_one(listener, response)
+        joined.push("${request}\n---REQUEST---\n")
+    }
+    joined.clone()
+}
+
+fn ptest_config(port: u16, attempts: u64) -> ProviderConfig {
+    ProviderConfig {
+        port: port,
+        api_key: "mock_key_0123456789",
+        max_attempts: attempts,
+        timeout_seconds: 5,
+    }
+}
+
+test "persistent idempotency survives reopen and replays" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bspay-store-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("store.txt")?
+        let store = ptest_open(path)
+        let begun = persistent_idempotency_begin(
+            mut store, "cust_42", "charge_order-1001", "fp-charge-1",
+            1000, 300,
+        )
+        assert ptest_decision(begun) == "started"
+        // Simulated crash: drop the store, reopen from disk. The
+        // claim must still be there, so a retry cannot start a
+        // second charge.
+        let reopened = ptest_open(path)
+        assert reopened.len() == 1
+        let retry = persistent_idempotency_begin(
+            mut reopened, "cust_42", "charge_order-1001", "fp-charge-1",
+            1010, 300,
+        )
+        assert ptest_decision(retry) == "in_progress"
+        let conflict = persistent_idempotency_begin(
+            mut reopened, "cust_42", "charge_order-1001", "fp-other",
+            1010, 300,
+        )
+        assert ptest_decision(conflict) == "conflict"
+        let completed = persistent_idempotency_complete(
+            mut reopened, "cust_42", "charge_order-1001", "fp-charge-1",
+            "pay_1001", 1020, 86400,
+        )
+        assert completed is .Ok(_)
+        let again = ptest_open(path)
+        let replay = persistent_idempotency_begin(
+            mut again, "cust_42", "charge_order-1001", "fp-charge-1",
+            2000, 300,
+        )
+        assert ptest_decision(replay) == "replay:pay_1001"
+        // Repeating the same completion is harmless; a different
+        // result for the same key is refused.
+        assert persistent_idempotency_complete(
+            mut again, "cust_42", "charge_order-1001", "fp-charge-1",
+            "pay_1001", 2001, 86400,
+        ) is .Ok(_)
+        assert persistent_idempotency_complete(
+            mut again, "cust_42", "charge_order-1001", "fp-charge-1",
+            "pay_9999", 2001, 86400,
+        ) is .Err(_)
+        // A different principal with the same key is independent.
+        let other = persistent_idempotency_begin(
+            mut again, "cust_99", "charge_order-1001", "fp-charge-1",
+            2002, 300,
+        )
+        assert ptest_decision(other) == "started"
+    }
+}
+
+test "persistent store corruption fails closed" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bspay-corrupt-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("store.txt")?
+        let store = ptest_open(path)
+        assert ptest_decision(persistent_idempotency_begin(
+            mut store, "cust_42", "charge_order-2001", "fp-1", 1000, 300,
+        )) == "started"
+        assert persistent_idempotency_complete(
+            mut store, "cust_42", "charge_order-2001", "fp-1",
+            "pay_2001", 1001, 86400,
+        ) is .Ok(_)
+        let good = ptest_read(path)
+        assert PersistentStore.open(path) is .Ok(_)
+        // Truncated file (crash-torn tail).
+        ptest_write(path, good[0..good.len() - 12])
+        assert PersistentStore.open(path) is .Err(_)
+        // One flipped field: per-record checksum must catch it.
+        let flipped = good.replace(
+            hex_encode(bytes_of("cust_42")),
+            hex_encode(bytes_of("cust_43")),
+        )
+        assert flipped != good
+        ptest_write(path, flipped)
+        assert PersistentStore.open(path) is .Err(_)
+        // Trailer count tampering.
+        ptest_write(path, good.replace("end\t1\t", "end\t2\t"))
+        assert PersistentStore.open(path) is .Err(_)
+        // Garbage and empty files are refused, never treated as
+        // an empty store (that would reopen every key).
+        ptest_write(path, "not a store\n")
+        assert PersistentStore.open(path) is .Err(_)
+        ptest_write(path, "")
+        assert PersistentStore.open(path) is .Err(_)
+        // The intact bytes still open afterwards.
+        ptest_write(path, good)
+        assert PersistentStore.open(path) is .Ok(_)
+    }
+}
+
+test "crash leftovers ignored and failed write keeps prior state" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bspay-crash-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("store.txt")?
+        let store = ptest_open(path)
+        assert ptest_decision(persistent_idempotency_begin(
+            mut store, "cust_42", "charge_order-3001", "fp-1", 1000, 300,
+        )) == "started"
+        // A temp sibling left by a crash before rename must not
+        // affect the committed file.
+        ptest_write("${path}.tmp-crash", "torn partial write")
+        let reopened = ptest_open(path)
+        assert reopened.len() == 1
+        assert ptest_decision(persistent_idempotency_begin(
+            mut reopened, "cust_42", "charge_order-3001", "fp-1",
+            1001, 300,
+        )) == "in_progress"
+        // A write that cannot land (missing parent directory)
+        // errors and leaves the in-memory store unchanged.
+        let bad_path = dir.join("missing/store.txt")?
+        let bad = ptest_open(bad_path)
+        assert persistent_idempotency_begin(
+            mut bad, "cust_42", "charge_order-3002", "fp-1", 1000, 300,
+        ) is .Err(_)
+        assert bad.len() == 0
+        assert bad.lookup("idem", "cust_42", "charge_order-3002")
+            is .None
+        // A directory is not a store file.
+        assert PersistentStore.open(dir.path()) is .Err(_)
+    }
+}
+
+test "persistent cap fails closed but replay still answers" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bspay-cap-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("store.txt")?
+        let store = ptest_open_cap(path, 1)
+        assert ptest_decision(persistent_idempotency_begin(
+            mut store, "cust_42", "charge_order-4001", "fp-1", 1000, 300,
+        )) == "started"
+        assert persistent_idempotency_complete(
+            mut store, "cust_42", "charge_order-4001", "fp-1",
+            "pay_4001", 1001, 86400,
+        ) is .Ok(_)
+        let refused = persistent_idempotency_begin(
+            mut store, "cust_42", "charge_order-4002", "fp-2", 1002, 300,
+        )
+        assert refused is .Err(m) && m.contains("cap")
+        assert ptest_decision(persistent_idempotency_begin(
+            mut store, "cust_42", "charge_order-4001", "fp-1", 1003, 300,
+        )) == "replay:pay_4001"
+        assert PersistentStore.open_with_cap(path, 0) is .Err(_)
+        assert PersistentStore.open_with_cap(
+            path, MAX_PERSISTENT_MAX_RECORDS + 1,
+        ) is .Err(_)
+    }
+}
+
+test "persistent force expire and release recover a crashed claim" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bspay-expire-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("store.txt")?
+        let store = ptest_open(path)
+        assert ptest_decision(persistent_idempotency_begin(
+            mut store, "cust_42", "charge_order-5001", "fp-1", 1000, 60,
+        )) == "started"
+        assert persistent_idempotency_force_expire(
+            mut store, "cust_42", "charge_order-5001", 1030,
+        ) is .Err(_)
+        assert persistent_idempotency_force_expire(
+            mut store, "cust_42", "charge_order-5001", 1061,
+        ) is .Ok(true)
+        assert ptest_open(path).len() == 0
+        assert ptest_decision(persistent_idempotency_begin(
+            mut store, "cust_42", "charge_order-5001", "fp-1", 1062, 60,
+        )) == "started"
+        assert persistent_idempotency_release(
+            mut store, "cust_42", "charge_order-5001", "fp-other",
+        ) is .Err(_)
+        assert persistent_idempotency_release(
+            mut store, "cust_42", "charge_order-5001", "fp-1",
+        ) is .Ok(true)
+        assert ptest_open(path).len() == 0
+    }
+}
+
+test "persistent webhook signature replay and tamper guards" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bspay-webhook-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("store.txt")?
+        let store = ptest_open(path)
+        let secret = "whsec_test_secret_0123456789abcdef"
+        let now: i64 = 1767225600
+        let payload = "{\"id\":\"evt_7001\",\"type\":\"charge.succeeded\",\"created\":${now},\"data\":{\"charge\":\"pay_7001\"}}"
+        let header = match sign_webhook(secret, now, payload) {
+            .Ok(v) => v.clone(),
+            .Err(m) => {
+                assert m == ""
+                ""
+            }
+        }
+        // Wrong secret and tampered payload never claim the event.
+        let wrong_header = match sign_webhook(
+            "whsec_wrong_secret_0123456789abcdef", now, payload,
+        ) {
+            .Ok(v) => v.clone(),
+            .Err(_) => "",
+        }
+        assert persistent_webhook_handle(
+            mut store, "acct_1", secret, wrong_header, payload, now,
+            300, 300,
+        ) is .Err(_)
+        assert persistent_webhook_handle(
+            mut store, "acct_1", secret, header,
+            payload.replace("pay_7001", "pay_9999"), now, 300, 300,
+        ) is .Err(_)
+        assert store.len() == 0
+        let claimed = persistent_webhook_handle(
+            mut store, "acct_1", secret, header, payload, now, 300, 300,
+        )
+        assert claimed is .Ok(.Claimed(event)) && event.id == "evt_7001"
+        let event = match claimed {
+            .Ok(.Claimed(v)) => v.clone(),
+            _ => WebhookEvent {
+                id: "", event_type: "", created_at: 0, payload: "",
+            },
+        }
+        // Redelivery while handling, then after completion, then
+        // after a reopen: never claimed twice.
+        assert persistent_webhook_handle(
+            mut store, "acct_1", secret, header, payload, now + 1,
+            300, 300,
+        ) is .Ok(.InProgress)
+        assert persistent_webhook_complete(
+            mut store, "acct_1", event, now + 2, 86400,
+        ) is .Ok(_)
+        assert persistent_webhook_handle(
+            mut store, "acct_1", secret, header, payload, now + 3,
+            300, 300,
+        ) is .Ok(.Duplicate)
+        let reopened = ptest_open(path)
+        assert persistent_webhook_handle(
+            mut reopened, "acct_1", secret, header, payload, now + 4,
+            300, 300,
+        ) is .Ok(.Duplicate)
+        // Same event id, different payload, validly signed: alarm.
+        let other_payload = "{\"id\":\"evt_7001\",\"type\":\"charge.succeeded\",\"created\":${now},\"data\":{\"charge\":\"pay_8888\"}}"
+        let other_header = match sign_webhook(secret, now, other_payload) {
+            .Ok(v) => v.clone(),
+            .Err(_) => "",
+        }
+        assert persistent_webhook_handle(
+            mut reopened, "acct_1", secret, other_header, other_payload,
+            now + 5, 300, 300,
+        ) is .Err(_)
+        // A correctly signed but stale delivery is outside the
+        // replay window.
+        assert persistent_webhook_handle(
+            mut reopened, "acct_1", secret, header, payload, now + 10000,
+            300, 300,
+        ) is .Err(_)
+    }
+}
+
+test "provider charge retries bounded with same idempotency key" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let listener = std.sys.Net.listen(
+            std.sys.SocketAddr.localhost(0),
+            std.sys.ListenOptions {
+                reuse_addr: true,
+                reuse_port: false,
+                backlog: 8,
+                v6_only: .None,
+            },
+        )?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let responses: Vec<str> = [
+            ptest_http("503 Service Unavailable", "{\"error\":\"busy\"}"),
+            ptest_http("503 Service Unavailable", "{\"error\":\"busy\"}"),
+            ptest_http(
+                "200 OK", "{\"id\":\"pay_8001\",\"status\":\"succeeded\"}",
+            ),
+        ]
+        let summary = scope {
+            let server = fork { ptest_serve(listener, responses) }
+            let result = provider_charge(
+                ptest_config(port, 5),
+                Money { minor: 2999, currency: "USD" },
+                "charge_order-8001",
+            )
+            let requests = server.join_ok()
+            match result {
+                .Ok(v) => "ok:${v.provider_ref}:${v.attempts}:${ptest_count(requests, "Idempotency-Key: charge_order-8001")}:${ptest_count(requests, "POST /v1/charges")}",
+                .Err(m) => "error:${m}",
+            }
+        }
+        assert summary == "ok:pay_8001:3:3:3"
+    }
+}
+
+test "provider rejection is not retried and config is capped" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        // Config and amount validation happen before any socket.
+        assert provider_charge(
+            ptest_config(9, 0),
+            Money { minor: 100, currency: "USD" },
+            "charge_order-9000",
+        ) is .Err(_)
+        assert provider_charge(
+            ptest_config(9, MAX_PROVIDER_ATTEMPTS + 1),
+            Money { minor: 100, currency: "USD" },
+            "charge_order-9000",
+        ) is .Err(_)
+        assert provider_charge(
+            ptest_config(9, 1),
+            Money { minor: 0, currency: "USD" },
+            "charge_order-9000",
+        ) is .Err(_)
+        assert provider_charge(
+            ptest_config(9, 1),
+            Money { minor: 100, currency: "XXX" },
+            "charge_order-9000",
+        ) is .Err(_)
+        let listener = std.sys.Net.listen(
+            std.sys.SocketAddr.localhost(0),
+            std.sys.ListenOptions {
+                reuse_addr: true,
+                reuse_port: false,
+                backlog: 8,
+                v6_only: .None,
+            },
+        )?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let responses: Vec<str> = [
+            ptest_http(
+                "402 Payment Required", "{\"error\":\"card_declined\"}",
+            ),
+        ]
+        let summary = scope {
+            let server = fork { ptest_serve(listener, responses) }
+            let result = provider_charge(
+                ptest_config(port, 5),
+                Money { minor: 100, currency: "USD" },
+                "charge_order-9001",
+            )
+            let requests = server.join_ok()
+            match result {
+                .Ok(v) => "ok:${v.provider_ref}",
+                .Err(m) => "error:${m}:${ptest_count(requests, "POST")}",
+            }
+        }
+        assert summary.contains("status 402")
+        assert summary.contains("after 1 attempt(s):1")
+    }
+}
+
+test "provider malformed response retries then fails bounded" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let listener = std.sys.Net.listen(
+            std.sys.SocketAddr.localhost(0),
+            std.sys.ListenOptions {
+                reuse_addr: true,
+                reuse_port: false,
+                backlog: 8,
+                v6_only: .None,
+            },
+        )?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let duplicate_keys = "{\"id\":\"pay_1\",\"id\":\"pay_2\",\"status\":\"succeeded\"}"
+        let responses: Vec<str> = [
+            ptest_http("200 OK", duplicate_keys),
+            ptest_http("200 OK", duplicate_keys),
+        ]
+        let summary = scope {
+            let server = fork { ptest_serve(listener, responses) }
+            let result = provider_refund(
+                ptest_config(port, 2), "pay_9002",
+                Money { minor: 100, currency: "USD" },
+                "refund_order-9002",
+            )
+            let requests = server.join_ok()
+            match result {
+                .Ok(v) => "ok:${v.provider_ref}",
+                .Err(m) => "error:${m}:${ptest_count(requests, "POST /v1/refunds")}",
+            }
+        }
+        assert summary.contains("after 2 attempt(s):2")
+    }
+}
+
+test "provider charge and refund replay from disk without recharging" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("bspay-e2e-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("store.txt")?
+        let listener = std.sys.Net.listen(
+            std.sys.SocketAddr.localhost(0),
+            std.sys.ListenOptions {
+                reuse_addr: true,
+                reuse_port: false,
+                backlog: 8,
+                v6_only: .None,
+            },
+        )?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        // Exactly two provider calls are scripted. A replay that
+        // wrongly called the provider again would block on a
+        // third accept and fail the test by timeout.
+        let responses: Vec<str> = [
+            ptest_http(
+                "200 OK", "{\"id\":\"pay_10001\",\"status\":\"succeeded\"}",
+            ),
+            ptest_http(
+                "200 OK", "{\"id\":\"ref_10001\",\"status\":\"succeeded\"}",
+            ),
+        ]
+        let summary = scope {
+            let server = fork { ptest_serve(listener, responses) }
+            let store = ptest_open(path)
+            let charged = provider_charge_idempotent(
+                mut store, ptest_config(port, 3), "cust_42",
+                Money { minor: 2999, currency: "USD" },
+                "charge_order-10001", 1000, 300, 86400,
+            )
+            let reopened = ptest_open(path)
+            let charged_again = provider_charge_idempotent(
+                mut reopened, ptest_config(port, 3), "cust_42",
+                Money { minor: 2999, currency: "USD" },
+                "charge_order-10001", 1010, 300, 86400,
+            )
+            let conflict = provider_charge_idempotent(
+                mut reopened, ptest_config(port, 3), "cust_42",
+                Money { minor: 3000, currency: "USD" },
+                "charge_order-10001", 1011, 300, 86400,
+            )
+            let refunded = provider_refund_idempotent(
+                mut reopened, ptest_config(port, 3), "cust_42",
+                "pay_10001",
+                Money { minor: 499, currency: "USD" },
+                "refund_order-10001", 1020, 300, 86400,
+            )
+            let refunded_again = provider_refund_idempotent(
+                mut reopened, ptest_config(port, 3), "cust_42",
+                "pay_10001",
+                Money { minor: 499, currency: "USD" },
+                "refund_order-10001", 1030, 300, 86400,
+            )
+            let requests = server.join_ok()
+            let first = match charged {
+                .Ok(v) => "${v.provider_ref}/${v.attempts}",
+                .Err(m) => "error:${m}",
+            }
+            let second = match charged_again {
+                .Ok(v) => "${v.provider_ref}/${v.attempts}",
+                .Err(m) => "error:${m}",
+            }
+            let third = match refunded {
+                .Ok(v) => "${v.provider_ref}/${v.attempts}",
+                .Err(m) => "error:${m}",
+            }
+            let fourth = match refunded_again {
+                .Ok(v) => "${v.provider_ref}/${v.attempts}",
+                .Err(m) => "error:${m}",
+            }
+            "${first}|${second}|${conflict is .Err(_)}|${third}|${fourth}|${ptest_count(requests, "POST")}"
+        }
+        assert summary == "pay_10001/1|pay_10001/0|true|ref_10001/1|ref_10001/0|2"
+    }
+}
+
+test "provider failure releases the durable claim for retry" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("bspay-release-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("store.txt")?
+        let listener = std.sys.Net.listen(
+            std.sys.SocketAddr.localhost(0),
+            std.sys.ListenOptions {
+                reuse_addr: true,
+                reuse_port: false,
+                backlog: 8,
+                v6_only: .None,
+            },
+        )?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let responses: Vec<str> = [
+            ptest_http(
+                "402 Payment Required", "{\"error\":\"card_declined\"}",
+            ),
+            ptest_http(
+                "200 OK", "{\"id\":\"pay_11001\",\"status\":\"succeeded\"}",
+            ),
+        ]
+        let summary = scope {
+            let server = fork { ptest_serve(listener, responses) }
+            let store = ptest_open(path)
+            let declined = provider_charge_idempotent(
+                mut store, ptest_config(port, 3), "cust_42",
+                Money { minor: 100, currency: "USD" },
+                "charge_order-11001", 1000, 300, 86400,
+            )
+            let after_decline = ptest_open(path).len()
+            let retried = provider_charge_idempotent(
+                mut store, ptest_config(port, 3), "cust_42",
+                Money { minor: 100, currency: "USD" },
+                "charge_order-11001", 1010, 300, 86400,
+            )
+            let requests = server.join_ok()
+            let second = match retried {
+                .Ok(v) => "${v.provider_ref}/${v.attempts}",
+                .Err(m) => "error:${m}",
+            }
+            "${declined is .Err(_)}|${after_decline}|${second}|${ptest_count(requests, "POST")}"
+        }
+        assert summary == "true|0|pay_11001/1|2"
+    }
+}

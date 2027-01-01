@@ -34,10 +34,10 @@ namespace bloodstack_payments
 //
 // Time is explicit: callers pass unix seconds (`now`) wherever a
 // decision depends on it, so every rule here is deterministic and
-// testable without a clock. Persistence is the caller's job: store
-// sessions, idempotency records, seen event ids, and refunds in
-// your own database, and treat the in-memory stores here as the
-// reference semantics for those tables.
+// testable without a clock. The in-memory stores here are the
+// reference semantics; persistent.blood is the durable
+// single-file version (plus a loopback mock provider adapter),
+// and multi-process deployments still belong in a database.
 //
 // Card data never belongs in this layer. Collect payment details
 // through your payment service's hosted fields or redirect flow,

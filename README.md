@@ -4,11 +4,12 @@ A provider-agnostic payment core in **pure Blood Lang**: integer
 minor-unit money, checkout sessions, HMAC webhook verification
 with a replay window, idempotency keys, and refunds.
 
-This package performs no network I/O and moves no money. It holds
-the models and rules that stay the same whichever payment service
-an application uses, so the service-specific code stays a thin
-adapter at the edge: send the request, store the references,
-verify the webhook, settle the refund.
+The core models move no money. `persistent.blood` adds a durable
+file-backed store and an HTTP/1.1 adapter to a **loopback mock
+provider only** (fixed 127.0.0.1, no TLS, no real credential), so
+the claim -> charge -> complete -> replay path can be exercised
+end to end locally; a production provider still needs a
+TLS-capable transport behind the same shapes.
 
 ## Install
 
@@ -579,18 +580,59 @@ refunding a payment the bank already clawed back pays the
 customer twice -- and reconcile the captured amount there.
 Dispute webhook events parse through the generic envelope.
 
+## Persistent store and local provider adapter
+
+`PersistentStore.open(path)` / `open_with_cap(path, max_records)`
+is a durable single-file store for idempotency claims and webhook
+event claims. Every mutation rewrites the file through a sibling
+temp file with fsync, atomic rename, and parent-directory fsync
+(`SyncMode.Stable`); each record carries a SHA-256 checksum and
+the trailer a count plus a whole-file checksum. Opening a
+truncated, tampered, duplicated, or otherwise corrupt file fails
+closed -- nothing is partially loaded or silently repaired.
+Caps: `DEFAULT_PERSISTENT_MAX_RECORDS` (10000, hard ceiling
+100000) and a 16 MiB file cap; at the cap new claims fail closed
+while replays still answer, and nothing is evicted.
+
+`persistent_idempotency_begin` fsyncs the in-progress claim
+before returning `Started`, so a crash reopens as `InProgress`,
+never as a fresh charge. Complete, release, and explicit
+force-expire after the lease deadline mirror the in-memory
+semantics. `persistent_webhook_handle` verifies the HMAC
+signature and replay window, strict-parses the event, and claims
+its id durably before the handler runs; redeliveries answer
+`Duplicate`/`InProgress`, and the same id with a different
+payload is an error.
+
+`provider_charge` / `provider_refund` POST to `/v1/charges` /
+`/v1/refunds` on a loopback mock (`ProviderConfig { port,
+api_key, max_attempts, timeout_seconds }`, attempts capped at 5,
+timeout at 30s, response at 64 KiB). Retries cover only
+429/500/502/503/504 and transport/malformed failures, always
+with the same `Idempotency-Key`; a 4xx rejection is never
+retried. `provider_charge_idempotent` /
+`provider_refund_idempotent` combine durable claim, provider
+call, and durable completion: a replay answers from disk with
+`attempts: 0` without touching the provider, and a provider
+failure releases the claim for retry. There is no host field by
+design, so this adapter cannot reach a public endpoint or do
+TLS -- that transport remains the application's job.
+
 ## Scope and responsibilities
 
-- No network I/O, no real charges, and no card data. Collect
-  payment details through your payment service's hosted fields
-  or redirect flow, and keep only references in these models.
-- The stores are in-memory reference semantics. Persist sessions,
-  idempotency records, seen event ids, and refunds in your own
-  database, with a uniqueness constraint on idempotency keys and
-  event ids so concurrent processes agree. For idempotency
-  records that also means compare-and-swap updates guarded by
-  the fencing generation and lease token hash, and no expiry
-  job that deletes in-progress claims (see Idempotency).
+- No real charges and no card data; the only network I/O is the
+  loopback mock adapter above. Collect payment details through
+  your payment service's hosted fields or redirect flow, and
+  keep only references in these models.
+- The in-memory stores are reference semantics; `PersistentStore`
+  is the single-process durable version. Multi-process
+  deployments still need their own database with a uniqueness
+  constraint on idempotency keys and event ids so concurrent
+  processes agree (the file store takes no inter-process lock).
+  For in-memory idempotency records that also means
+  compare-and-swap updates guarded by the fencing generation and
+  lease token hash, and no expiry job that deletes in-progress
+  claims (see Idempotency).
 - Time is explicit: callers pass unix seconds wherever a decision
   depends on it. The stores trust that clock: a `now` in
   milliseconds (or any far-future value) prunes completed
@@ -616,7 +658,7 @@ Dispute webhook events parse through the generic envelope.
 
 ```bash
 blood check
-blood test    # 99 tests
+blood test    # 110 tests
 cd examples && blood run     # checkout, idempotency replay, webhook, refund example
 ```
 
