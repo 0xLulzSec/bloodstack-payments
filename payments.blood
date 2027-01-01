@@ -428,11 +428,37 @@ fn ref_error(s: str, what: str) -> str {
 // bound and passes, as does any secret over a wider
 // alphabet (hex, base64, a passphrase, raw random bytes
 // each show far more than eight distinct bytes at these
-// lengths). No shape check can prove a secret is random,
-// but this one can refuse the provably-not-random cases.
-// Algebraic sequences (quadratic, Fibonacci, geometric) and
-// separator-grouped runs still pass: this refuses shapes,
-// it does not grade entropy.
+// lengths). The same capacity argument applies to a known
+// restricted class however many distinct symbols it shows:
+// a digits-only secret draws from an alphabet of ten, so at
+// most 38 digits carry under 128 bits (32 digits is about
+// 106) and it is degenerate however irregular the digits;
+// 39 digits reach the bound and pass. Hex is the same
+// trap in encoding form: sixteen hex characters look like
+// a 16-byte secret but carry four bits each, about 64
+// bits, and even 31 carry under 128, so a hex-only secret
+// (either case; case is spelling, not entropy) is refused
+// below 32 characters, where it reaches the bound. An
+// algebraic byte sequence is determined by its first bytes
+// and one rule -- a quadratic (constant second difference),
+// a Fibonacci recurrence, or a geometric ratio, each
+// modulo 256 and each allowed the same one break in four
+// as a sequential run -- so it is degenerate however wide
+// its alphabet looks. The same rules over letter values
+// modulo 26 are no better: wrapping z back to a hides the
+// rule from the byte checks, and folding case hides it
+// further, so a letters-only secret whose case-folded
+// values follow a quadratic (a constant step is the
+// zero-second-difference case), Fibonacci, or geometric
+// rule modulo 26 is degenerate too. And grouping a run
+// with separators ("abcd-efgh-ijkl-...") changes none of
+// that: the stripped form is judged by the same checks,
+// so a separator cannot launder a sequential, periodic,
+// algebraic, small-alphabet, digits-only, or hex-only
+// secret into a passing one. No shape check
+// can prove a secret is random, but this one can refuse the
+// provably-not-random cases: it refuses shapes, it does not
+// grade entropy.
 fn is_degenerate_bytes(secret: Vec<u8>) -> bool {
     let period: u64 = 1
     loop {
@@ -457,6 +483,11 @@ fn is_degenerate_bytes(secret: Vec<u8>) -> bool {
     }
     is_sequential_bytes(secret)
         || is_small_alphabet_bytes(secret)
+        || is_digits_only_under_capacity(secret)
+        || is_hex_only_under_capacity(secret)
+        || is_algebraic_bytes(secret)
+        || is_algebraic_letters(secret)
+        || is_separator_grouped_degenerate(secret)
 }
 
 // True when some constant difference (mod 256) fits at
@@ -522,6 +553,220 @@ fn is_small_alphabet_bytes(secret: Vec<u8>) -> bool {
         _ => 42,
     }
     secret.len() <= max_len
+}
+
+// True when every byte is an ASCII digit and the length
+// cannot carry 128 bits over a ten-symbol alphabet:
+// 38 digits is about 126 bits, 39 about 130. Unlike the
+// observed distinct count, the class is known exactly, so
+// showing all ten digits does not help a 32-digit secret.
+fn is_digits_only_under_capacity(secret: Vec<u8>) -> bool {
+    if secret.len() < 16 || secret.len() > 38 { return false }
+    for b in secret {
+        if !is_digit(b) { return false }
+    }
+    true
+}
+
+// True when every byte is a hex digit (either case) and
+// the length cannot carry 128 bits at four bits per
+// character: 16 characters is about 64 bits, 31 is 124,
+// and 32 reaches the bound. Case is not counted as
+// entropy: a hex encoding spelled in mixed case is still
+// a hex encoding, and crediting the case bits would wave
+// through exactly the truncated-digest secret this
+// refuses. A longer hex secret, and any secret with a
+// non-hex byte, is untouched by this check.
+fn is_hex_only_under_capacity(secret: Vec<u8>) -> bool {
+    if secret.len() < 16 || secret.len() > 31 { return false }
+    for b in secret {
+        if !is_digit(b)
+            && !(b >= 97 && b <= 102)
+            && !(b >= 65 && b <= 70) {
+            return false
+        }
+    }
+    true
+}
+
+// True when an algebraic rule determines the bytes (mod
+// 256), allowing at most one break in four like the
+// sequential check: a quadratic sequence (constant second
+// difference), a Fibonacci recurrence (each byte the sum
+// of the two before it), or a geometric sequence (each
+// byte a constant multiple of the one before it). The
+// first bytes plus the rule regenerate the secret, so its
+// alphabet width is decoration. Below 16 bytes every
+// caller refuses the secret as too short anyway.
+fn is_algebraic_bytes(secret: Vec<u8>) -> bool {
+    if secret.len() < 16 { return false }
+    // Quadratic: try the first quarter-plus-one second
+    // differences as the constant, as `is_sequential_bytes`
+    // tries candidate steps.
+    let second_count = secret.len() - 2
+    let max_second_breaks = second_count / 4
+    let candidate: u64 = 2
+    loop {
+        if candidate > max_second_breaks + 2 { break }
+        let step = (secret[candidate].to_i64()
+            - 2 * secret[candidate - 1].to_i64()
+            + secret[candidate - 2].to_i64() + 512) % 256
+        let breaks: u64 = 0
+        let i: u64 = 2
+        loop {
+            if i >= secret.len() { break }
+            let diff = (secret[i].to_i64()
+                - 2 * secret[i - 1].to_i64()
+                + secret[i - 2].to_i64() + 512) % 256
+            if diff != step { breaks = breaks + 1 }
+            if breaks > max_second_breaks { break }
+            i = i + 1
+        }
+        if breaks <= max_second_breaks { return true }
+        candidate = candidate + 1
+    }
+    // Fibonacci recurrence.
+    let fib_breaks: u64 = 0
+    let i: u64 = 2
+    loop {
+        if i >= secret.len() { break }
+        let expected = (secret[i - 1].to_i64()
+            + secret[i - 2].to_i64()) % 256
+        if secret[i].to_i64() != expected {
+            fib_breaks = fib_breaks + 1
+        }
+        if fib_breaks > max_second_breaks { break }
+        i = i + 1
+    }
+    if fib_breaks <= max_second_breaks { return true }
+    // Geometric: some constant ratio. Every ratio is tried,
+    // but counting stops once breaks pass the allowance, so
+    // an ordinary secret costs a few steps per ratio.
+    let max_breaks = (secret.len() - 1) / 4
+    let ratio: i64 = 0
+    loop {
+        if ratio > 255 { break }
+        let breaks: u64 = 0
+        let j: u64 = 1
+        loop {
+            if j >= secret.len() { break }
+            let expected = (secret[j - 1].to_i64() * ratio) % 256
+            if secret[j].to_i64() != expected {
+                breaks = breaks + 1
+            }
+            if breaks > max_breaks { break }
+            j = j + 1
+        }
+        if breaks <= max_breaks { return true }
+        ratio = ratio + 1
+    }
+    false
+}
+
+// True when a letters-only secret follows an algebraic
+// rule over case-folded letter values (a/A = 0, ..., z/Z =
+// 25) modulo 26, allowing at most one break in four like
+// the byte checks: a quadratic sequence (constant second
+// difference; a constant step wrapping z to a is the
+// zero case), a Fibonacci recurrence, or a geometric
+// ratio. The wrap and the case fold are exactly what hide
+// these from the modulo-256 checks -- the byte differences
+// jump by 26 at every wrap -- while the first letters and
+// the rule still regenerate the secret. Any non-letter
+// byte takes the secret out of this shape entirely, so a
+// passphrase with spaces, digits, or punctuation is
+// untouched however its letters run. Below 16 bytes every
+// caller refuses the secret as too short anyway.
+fn is_algebraic_letters(secret: Vec<u8>) -> bool {
+    if secret.len() < 16 { return false }
+    let values = Vec.new<i64>()
+    for b in secret {
+        if is_lower(b) {
+            values.push((b - 97).to_i64())
+        } else if is_upper(b) {
+            values.push((b - 65).to_i64())
+        } else {
+            return false
+        }
+    }
+    // Quadratic: try the first quarter-plus-one second
+    // differences as the constant, as in
+    // `is_algebraic_bytes`.
+    let second_count = values.len() - 2
+    let max_second_breaks = second_count / 4
+    let candidate: u64 = 2
+    loop {
+        if candidate > max_second_breaks + 2 { break }
+        let step = (values[candidate]
+            - 2 * values[candidate - 1]
+            + values[candidate - 2] + 52) % 26
+        let breaks: u64 = 0
+        let i: u64 = 2
+        loop {
+            if i >= values.len() { break }
+            let diff = (values[i] - 2 * values[i - 1]
+                + values[i - 2] + 52) % 26
+            if diff != step { breaks = breaks + 1 }
+            if breaks > max_second_breaks { break }
+            i = i + 1
+        }
+        if breaks <= max_second_breaks { return true }
+        candidate = candidate + 1
+    }
+    // Fibonacci recurrence.
+    let fib_breaks: u64 = 0
+    let i: u64 = 2
+    loop {
+        if i >= values.len() { break }
+        if values[i] != (values[i - 1] + values[i - 2]) % 26 {
+            fib_breaks = fib_breaks + 1
+        }
+        if fib_breaks > max_second_breaks { break }
+        i = i + 1
+    }
+    if fib_breaks <= max_second_breaks { return true }
+    // Geometric: some constant ratio modulo 26.
+    let max_breaks = (values.len() - 1) / 4
+    let ratio: i64 = 0
+    loop {
+        if ratio > 25 { break }
+        let breaks: u64 = 0
+        let j: u64 = 1
+        loop {
+            if j >= values.len() { break }
+            if values[j] != (values[j - 1] * ratio) % 26 {
+                breaks = breaks + 1
+            }
+            if breaks > max_breaks { break }
+            j = j + 1
+        }
+        if breaks <= max_breaks { return true }
+        ratio = ratio + 1
+    }
+    false
+}
+
+// True when removing separator bytes (space, '-', '.', '/',
+// ':', '_') leaves a degenerate secret of at least 16
+// bytes: grouping a run ("abcd-efgh-ijkl-...", a grouped
+// digit string) must not launder it past the checks above.
+// The stripped form holds no separators, so the recursion
+// ends there. A passphrase whose stripped form is not
+// itself a refused shape is untouched.
+fn is_separator_grouped_degenerate(secret: Vec<u8>) -> bool {
+    if secret.len() < 16 { return false }
+    let stripped = Vec.new<u8>()
+    let separators: u64 = 0
+    for b in secret {
+        if b == 32 || b == 45 || b == 46 || b == 47
+            || b == 58 || b == 95 {
+            separators = separators + 1
+        } else {
+            stripped.push(b)
+        }
+    }
+    if separators < 2 || stripped.len() < 16 { return false }
+    is_degenerate_bytes(stripped)
 }
 
 fn is_degenerate_secret_text(secret: str) -> bool {
@@ -1971,18 +2216,26 @@ fn money_fingerprint_field(m: Money) -> str {
 // Line item names fingerprint in the canonical trimmed form
 // `CheckoutSession.new` stores, so a hand-built or
 // deserialized session with a padded name is the same
-// request, not a conflict. Status, payment reference, and
+// request, not a conflict. Line items fingerprint as a
+// multiset, in sorted order of their encoded form, like
+// metadata in sorted key order: the same items presented
+// in a different order -- a cart serialized from a map, a
+// retry rebuilt from stored rows -- are the same request
+// with the same total, and must replay, not conflict into
+// a second checkout under a fresh key. Adding, removing,
+// splitting, or repricing an item still changes the
+// fingerprint. Status, payment reference, and
 // creation time are excluded: they change over the session's
 // life or with the clock, not with the request's meaning.
 // Field order is fixed and every value is length-prefixed,
 // so two different requests cannot collide by shifting field
-// boundaries. The domain tag is `checkout-v3`: fingerprints
-// stored under `checkout-v2` do not match, so an in-progress
+// boundaries. The domain tag is `checkout-v4`: fingerprints
+// stored under `checkout-v3` do not match, so an in-progress
 // claim fingerprinted before this change conflicts (fails
 // closed) instead of replaying after it.
 pub fn checkout_fingerprint(session: CheckoutSession) -> str {
     let fields = Vec.new<str>()
-    fields.push("checkout-v3")
+    fields.push("checkout-v4")
     fields.push(session.id.clone())
     fields.push(money_fingerprint_field(session.amount_total))
     fields.push(session.customer_ref.clone())
@@ -1991,11 +2244,19 @@ pub fn checkout_fingerprint(session: CheckoutSession) -> str {
     fields.push("${session.expires_at}")
     fields.push(session.idempotency_key.clone())
     fields.push("line_items:${session.line_items.len()}")
+    // Each item as one length-prefixed triple, sorted, so
+    // presentation order cannot change the fingerprint
+    // while the encoding stays injective: no two different
+    // (name, quantity, unit amount) triples encode alike.
+    let items = Vec.new<str>()
     for item in session.line_items {
-        fields.push(trim_text(item.name))
-        fields.push("${item.quantity}")
-        fields.push(money_fingerprint_field(item.unit_amount))
+        let name = trim_text(item.name)
+        let quantity = "${item.quantity}"
+        let unit = money_fingerprint_field(item.unit_amount)
+        items.push("${name.len()}:${name};${quantity.len()}:${quantity};${unit.len()}:${unit};")
     }
+    items.sort()
+    for item in items { fields.push(item.clone()) }
     let keys = Vec.new<str>()
     session.metadata.for_each({ k, _v => keys.push(k.clone()) })
     keys.sort()
@@ -2203,7 +2464,7 @@ pub struct IdempotencyStore {
 pub fn IdempotencyStore.new(secret: str) -> Result<IdempotencyStore, str> {
     if secret.len() < 32 || secret.len() > 255 || has_control(secret)
         || is_degenerate_secret_text(secret) {
-        return .Err("idempotency store secret must be 32-255 bytes without control characters and not a repeated, sequential, or small-alphabet pattern")
+        return .Err("idempotency store secret must be 32-255 bytes without control characters and not a repeated, sequential, algebraic, separator-grouped, digits-only, hex-only, or small-alphabet pattern")
     }
     .Ok(IdempotencyStore {
         records: Map.new<str, IdempotencyRecord>(),
@@ -3706,7 +3967,7 @@ pub struct EventStore {
 pub fn EventStore.new(secret: str) -> Result<EventStore, str> {
     if secret.len() < 32 || secret.len() > 255 || has_control(secret)
         || is_degenerate_secret_text(secret) {
-        return .Err("event store secret must be 32-255 bytes without control characters and not a repeated, sequential, or small-alphabet pattern")
+        return .Err("event store secret must be 32-255 bytes without control characters and not a repeated, sequential, algebraic, separator-grouped, digits-only, hex-only, or small-alphabet pattern")
     }
     .Ok(EventStore {
         records: Map.new<str, EventRecord>(),
@@ -3806,6 +4067,16 @@ fn event_claim_token_hash(secret: str, token: str) -> str {
     hmac_fields(secret, ["event-claim-hash-v2", token.clone()])
 }
 
+// True only when the claim is the exact claim this store
+// granted for the record, event type included: every public
+// identity field of the claim is checked against the record,
+// so a claim mutated to name a different event type cannot
+// complete, renew, or release the event it was granted for
+// (or be routed by its mutated type after completing). The
+// payload hash already covers the type, but the claim's own
+// copy is what callers read, so it is verified, not trusted.
+// `lease_expires_at` stays unchecked: the record is
+// authoritative for expiry, as with idempotency leases.
 fn event_claim_owns(
     secret: str,
     record: EventRecord,
@@ -3813,13 +4084,15 @@ fn event_claim_owns(
 ) -> bool {
     let principal_ok = record.principal == claim.principal
     let id_ok = record.event_id == claim.event_id
+    let type_ok = record.event_type == claim.event_type
     let hash_ok = constant_time_eq_str(record.payload_hash, claim.payload_hash)
     let generation_ok = record.fencing_token == claim.fencing_token
     let token_ok = constant_time_eq_str(
         record.claim_token_hash,
         event_claim_token_hash(secret, claim.token),
     )
-    principal_ok && id_ok && hash_ok && generation_ok && token_ok
+    principal_ok && id_ok && type_ok && hash_ok
+        && generation_ok && token_ok
 }
 
 // As `lease_shape_ok`, for event claims: shape is checked
@@ -4232,16 +4505,28 @@ pub fn Refund.cancel(mut refund: Refund) -> Result<(), str> {
 }
 
 // Canonical fingerprint of the refund request itself: payment,
-// amount with currency, and reason. The refund id and creation
-// time are deliberately excluded, so a retry that mints a fresh
-// id still fingerprints as the same operation, while the same
-// idempotency key carrying a different amount, currency, reason,
-// or payment fingerprints as a conflict. An invalid currency
-// code fingerprints as its raw text, never as the empty string
-// normalize_currency returns for every invalid code: otherwise
-// a hand-built refund in "US" and one in "EU" would fingerprint
-// identically and replay each other. Valid codes fingerprint
-// exactly as before.
+// amount with currency, reason, and the refund's own
+// idempotency key. The refund id and creation time are
+// deliberately excluded, so a retry that mints a fresh id
+// still fingerprints as the same operation, while the same
+// store key carrying a different amount, currency, reason,
+// payment, or refund idempotency key fingerprints as a
+// conflict -- and a refund whose idempotency key was mutated
+// after creation no longer matches the fingerprint stored at
+// creation, so a tamper check before executing catches it
+// instead of forwarding a fresh key to the provider and
+// duplicating the refund, exactly as `checkout_fingerprint`
+// covers the session's key. (Inside `RefundLedger.add` the
+// key is already the replay lookup, so covering it changes
+// nothing there.) An invalid currency code fingerprints as
+// its raw text, never as the empty string normalize_currency
+// returns for every invalid code: otherwise a hand-built
+// refund in "US" and one in "EU" would fingerprint
+// identically and replay each other. The domain tag is
+// `refund-v2`: fingerprints stored under the old `refund`
+// tag do not match, so an in-progress claim fingerprinted
+// before this change conflicts (fails closed) instead of
+// replaying after it.
 pub fn refund_fingerprint(refund: Refund) -> str {
     let normalized = normalize_currency(refund.amount.currency)
     let currency = if normalized.is_empty() {
@@ -4250,11 +4535,12 @@ pub fn refund_fingerprint(refund: Refund) -> str {
         normalized
     }
     fingerprint_fields([
-        "refund",
+        "refund-v2",
         refund.payment_ref.clone(),
         currency,
         "${refund.amount.minor}",
         trim_text(refund.reason),
+        refund.idempotency_key.clone(),
     ])
 }
 

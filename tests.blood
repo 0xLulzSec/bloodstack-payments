@@ -1487,7 +1487,7 @@ test "differential refund fingerprint invalid currencies do not collide" {
         id: "ref_3", payment_ref: "pay_1001",
         amount: Money { minor: 100, currency: "usd" },
         reason: "x", status: .Pending, created_at: 2,
-        idempotency_key: "refund_key_3",
+        idempotency_key: "refund_key_2",
     }
     assert refund_fingerprint(lower) == refund_fingerprint(upper)
     assert fingerprint_fields(["ab", "c"])
@@ -2740,7 +2740,7 @@ test "differential r6 checkout fingerprint canonicalizes padded item name" {
     }
     assert padded_refund.reason == "duplicate"
     let plain_refund = make_refund(
-        "rf_plain6", 100, "duplicate", 1000, "refund-key-plain6",
+        "rf_plain6", 100, "duplicate", 1000, "refund-key-pad6",
     )
     assert refund_fingerprint(padded_refund)
         == refund_fingerprint(plain_refund)
@@ -2886,7 +2886,7 @@ test "differential r6 bounded work lease claim and webhook secret shapes" {
         buf.push_byte((33 + (state / 65536) % 94).to_u8())
         k = k + 1
     }
-    let max_secret = buf.to_str() ?? ""
+    let max_secret = match (try buf.to_str()).ok() { .Some(v) => v, .None => "" }
     let payload = "{\"id\":\"evt_b6\",\"type\":\"x.y\",\"created\":1000}"
     let header = match sign_webhook(max_secret.clone(), 1000, payload) {
         .Ok(v) => v,
@@ -3802,16 +3802,17 @@ test "differential r11 sequential secret checkout fingerprint currency" {
         != checkout_fingerprint(item_eu)
     // A valid session's amount fields are still the format
     // spelling. (Round 12 added the session idempotency key
-    // and bumped the tag to checkout-v3, so the field list
-    // below is the current one.)
+    // under checkout-v3; round 15 sorted the line items as
+    // encoded triples under checkout-v4, so the field list
+    // below is the current one, Pen before Notebook.)
     assert checkout_fingerprint(sample_session())
         == fingerprint_fields([
-            "checkout-v3", "cs_1001", "USD 29.99", "cust_42",
+            "checkout-v4", "cs_1001", "USD 29.99", "cust_42",
             "https://shop.example.com/success",
             "https://shop.example.com/cancel",
             "2800", "checkout_order-1001", "line_items:2",
-            "Notebook", "2", "USD 12.50",
-            "Pen", "1", "USD 4.99",
+            "3:Pen;1:1;8:USD 4.99;",
+            "8:Notebook;1:2;9:USD 12.50;",
             "metadata:0",
         ])
 }
@@ -3921,6 +3922,148 @@ test "differential r12 near periodic small alphabet fingerprint key" {
         "cust_42", "checkout_shared-key",
         checkout_fingerprint(mutated_key), 1001, 3600,
     ) is .Ok(.Conflict)
+}
+
+test "differential r13 refund fingerprint key and event claim type" {
+    // refund_fingerprint covered payment, amount, and reason
+    // but not the refund's own idempotency key -- the same
+    // residual checkout_fingerprint had before checkout-v3:
+    // two refunds differing only there fingerprinted
+    // identically, so under one store key the second replayed
+    // the first, and mutating the key after creation passed a
+    // stored-fingerprint tamper check on the way to forwarding
+    // a fresh key to the provider and duplicating the refund.
+    // The key is a fingerprint field now (refund-v2); the id
+    // and creation time stay excluded, so a retry that mints
+    // a fresh id under the same key still replays, in the
+    // ledger and under a store key alike.
+    let original = make_refund(
+        "ref_1", 1000, "duplicate", 2000, "refund_r13_key_a",
+    )
+    let mutated_key = make_refund(
+        "ref_1", 1000, "duplicate", 2000, "refund_r13_key_b",
+    )
+    let no_key = make_refund("ref_1", 1000, "duplicate", 2000, "")
+    let retry = make_refund(
+        "ref_2", 1000, "duplicate", 2005, "refund_r13_key_a",
+    )
+    assert refund_fingerprint(original)
+        != refund_fingerprint(mutated_key)
+    assert refund_fingerprint(original) != refund_fingerprint(no_key)
+    assert refund_fingerprint(original) == refund_fingerprint(retry)
+    let store = test_store()
+    assert store.begin(
+        "cust_42", "refund_shared-key",
+        refund_fingerprint(original), 1000, 3600,
+    ) is .Ok(.Started(_))
+    assert store.begin(
+        "cust_42", "refund_shared-key",
+        refund_fingerprint(mutated_key), 1001, 3600,
+    ) is .Ok(.Conflict)
+    let ledger = make_ledger(2999)
+    assert ledger.add(original) is .Ok(.Added(_))
+    assert ledger.add(retry) is .Ok(.Replay(_))
+
+    // event_claim_owns checked principal, id, payload hash,
+    // fencing generation, and token, but not the claim's
+    // event_type: a claim mutated to name a different type
+    // still completed, renewed, and released the event it was
+    // granted for, and a caller routing by the claim's type
+    // after completion would route it as the mutated type.
+    // The type is verified against the record now; the
+    // unmutated claim still completes.
+    let event_store = test_event_store()
+    let event = make_event("evt_r13_1", "{\"id\":\"evt_r13_1\"}")
+    let claim = claim_from(
+        event_store.claim("acct_1", event, 1000, 600),
+    )
+    let mutated_claim = claim.clone()
+    mutated_claim.event_type = "charge.dispute.created"
+    assert event_store.complete(mutated_claim.clone(), 1001, 3600)
+        is .Err(_)
+    assert event_store.renew(mutated_claim.clone(), 1001, 600)
+        is .Err(_)
+    assert event_store.release(mutated_claim, 1001) is .Err(_)
+    assert event_store.complete(claim, 1001, 3600) is .Ok(())
+}
+
+test "differential r14 algebraic separator-grouped digits-only secret" {
+    // The degenerate-secret comment named its own residuals:
+    // algebraic sequences and separator-grouped runs still
+    // passed, and a digits-only secret showed ten distinct
+    // bytes, so the small-alphabet capacity check (at most
+    // eight distinct) waved a 32-digit secret through at
+    // about 106 bits maximum. A quadratic, Fibonacci, or
+    // geometric byte sequence (mod 256, one break in four
+    // allowed, as for sequential runs) is determined by its
+    // first bytes and one rule; grouping a run with
+    // separators launders nothing, because the stripped
+    // form is judged by the same checks; and digits-only is
+    // a known ten-symbol class, refused up to 38 digits
+    // (under 128 bits) however irregular. Both stores,
+    // webhook signing (single and rotation list), and
+    // session-id entropy refuse all three shapes, and
+    // verification fails generically even correctly signed.
+    for grouped in [
+        "abcd-efgh-ijkl-mnop-qrst-uvwx-yzab-cdef",
+        "abcd_efgh_ijkl_mnop_qrst_uvwx_yzab_cdef",
+        "abcd efgh ijkl mnop qrst uvwx yzab cdef",
+        "3141-5926-5358-9793-2384-6264-3383-2795",
+        "31415926535897932384626433832795",
+        "31415926535897932384626433832795028841",
+    ] {
+        assert IdempotencyStore.new(grouped.clone()) is .Err(_)
+        assert EventStore.new(grouped) is .Err(_)
+    }
+    assert sign_webhook("3141592653589793", 1000, "{}") is .Err(_)
+    assert sign_webhook_with_secrets(
+        ["whsec_test_secret_0123456789", "3141592653589793"],
+        1000, "{}",
+    ) is .Err(_)
+    let digits_mac = hex_encode(vec_of_32(
+        std.crypto.hmac_sha256(
+            bytes_of("3141592653589793"), bytes_of("1000.{}"))))
+    assert verify_webhook(
+        "3141592653589793", "t=1000,v1=${digits_mac}",
+        "{}", 1000, 300,
+    ) is .Err(_)
+    // Quadratic (constant second difference), Fibonacci, and
+    // geometric byte sequences, plus a quadratic with two
+    // bytes mutated (a near-algebraic shape, still refused).
+    let algebraics: Vec<Vec<u8>> = [
+        [65, 68, 73, 80, 89, 100, 113, 128, 145, 164, 185, 208,
+         233, 4, 33, 64, 97, 132, 169, 208, 249, 36, 81, 128,
+         177, 228, 25, 80, 137, 196, 1, 64],
+        [97, 98, 195, 37, 232, 13, 245, 2, 247, 249, 240, 233,
+         217, 194, 155, 93, 248, 85, 77, 162, 239, 145, 128, 17,
+         145, 162, 51, 213, 8, 221, 229, 194],
+        [65, 195, 73, 219, 145, 179, 25, 75, 225, 163, 233, 187,
+         49, 147, 185, 43, 129, 131, 137, 155, 209, 115, 89, 11,
+         33, 99, 41, 123, 113, 83, 249, 235],
+        [65, 68, 73, 80, 89, 100, 113, 128, 145, 164, 185, 208,
+         233, 4, 33, 64, 97, 132, 169, 208, 249, 36, 81, 128,
+         177, 228, 25, 80, 137, 196, 1, 65],
+    ]
+    for algebraic in algebraics {
+        assert checkout_session_id_from_entropy(algebraic.clone())
+            is .Err(_)
+        assert sign_webhook_bytes(algebraic, 1000, bytes_of("{}"))
+            is .Err(_)
+    }
+    // The bounds are capacity and shape, not the class
+    // alone: 39 digits reach 128 bits, grouped random hex
+    // strips to no refused shape, and ordinary secrets and
+    // passphrases are untouched.
+    assert IdempotencyStore.new(
+        "314159265358979323846264338327950288419") is .Ok(_)
+    assert IdempotencyStore.new(
+        "9f2c-41ab-77d0-e315-8b6a-02f4-c591-6d3e") is .Ok(_)
+    assert IdempotencyStore.new(
+        "correct horse battery staple 42!") is .Ok(_)
+    assert IdempotencyStore.new(
+        "test-idempotency-secret-0123456789") is .Ok(_)
+    assert sign_webhook(
+        "whsec_test_secret_0123456789", 1000, "{}") is .Ok(_)
 }
 
 test "audit BLOODSTACK-PAYMENTS-01 https host global unicast only" {
@@ -4172,4 +4315,127 @@ test "audit BLOODSTACK-PAYMENTS-07 misc fail closed" {
         "ref_pad", "pay_1", usd(100), "${padded_reason}x",
         1000, "refund_pad_key1",
     ) is .Ok(_)
+}
+
+test "differential r15 algebraic letters hex capacity item order" {
+    // Residuals of the r14 degenerate-secret fix: the
+    // algebraic check ran modulo 256, so the same rules
+    // over letter values modulo 26 -- wrapping z to a, in
+    // either case -- passed as a 32-byte store secret and
+    // a 16-byte webhook secret, determined by their first
+    // letters and one rule. Quadratic (constant second
+    // difference, a wrapping constant step included),
+    // Fibonacci, and geometric letter sequences are refused
+    // now, near forms and separator-grouped forms included,
+    // by both stores, webhook signing, and session-id
+    // entropy, and fail verification generically.
+    for algebraic in [
+        "hilqxgretkdyvuvydktergxqlihilqxg",
+        "dhkrbstleptibjktdwzvupjyhfmrduxr",
+        "HilQxgRetKdyVuvYdkTerGxqLihIlqXg",
+        "hilqxgretkdyvuvydktergxqlihilqzz",
+        "hilq-xgre-tkdy-vuvu-ydkt-ergx-qlih-ilqx",
+    ] {
+        assert IdempotencyStore.new(algebraic.clone()) is .Err(_)
+        assert EventStore.new(algebraic) is .Err(_)
+    }
+    assert sign_webhook("dvrpbhxfjlztdvrp", 1000, "{}") is .Err(_)
+    assert sign_webhook("hilqxgretkdyvuvu", 1000, "{}") is .Err(_)
+    assert sign_webhook("dhkrbstleptibjkt", 1000, "{}") is .Err(_)
+    let letters_mac = hex_encode(vec_of_32(
+        std.crypto.hmac_sha256(
+            bytes_of("dvrpbhxfjlztdvrp"), bytes_of("1000.{}"))))
+    assert verify_webhook(
+        "dvrpbhxfjlztdvrp", "t=1000,v1=${letters_mac}",
+        "{}", 1000, 300,
+    ) is .Err(_)
+    assert checkout_session_id_from_entropy(
+        bytes_of("hilqxgretkdyvuvu")) is .Err(_)
+
+    // Hex-only is the digits-only capacity trap in encoding
+    // form: 16 hex characters passed the 16-byte webhook
+    // minimum at about 64 bits, and 31 at 124. Below 32
+    // characters a hex-only secret (either case, grouped
+    // or not) is refused the same way; 32 reaches 128 bits
+    // and passes, as do non-algebraic letters and ordinary
+    // passphrases.
+    for short_hex in [
+        "9f2c41ab77d0e315",
+        "9F2C41AB77D0E315",
+        "9f2C41aB77D0e315",
+        "9f2c41ab77d0e3158b6a02f4c5916d3",
+        "9f2c-41ab-77d0-e315",
+    ] {
+        assert sign_webhook(short_hex, 1000, "{}") is .Err(_)
+    }
+    assert sign_webhook_with_secrets(
+        ["whsec_test_secret_0123456789", "9f2c41ab77d0e315"],
+        1000, "{}",
+    ) is .Err(_)
+    let hex_mac = hex_encode(vec_of_32(
+        std.crypto.hmac_sha256(
+            bytes_of("9f2c41ab77d0e315"), bytes_of("1000.{}"))))
+    assert verify_webhook(
+        "9f2c41ab77d0e315", "t=1000,v1=${hex_mac}",
+        "{}", 1000, 300,
+    ) is .Err(_)
+    assert checkout_session_id_from_entropy(
+        bytes_of("9f2c41ab77d0e315")) is .Err(_)
+    assert sign_webhook(
+        "9f2c41ab77d0e3158b6a02f4c5916d3e", 1000, "{}") is .Ok(_)
+    assert IdempotencyStore.new(
+        "9f2c41ab77d0e3158b6a02f4c5916d3e") is .Ok(_)
+    assert IdempotencyStore.new(
+        "xkqvbnmzjhgfdsapowierutylaksmcnv") is .Ok(_)
+    assert IdempotencyStore.new(
+        "correct horse battery staple 42!") is .Ok(_)
+
+    // checkout_fingerprint hashed line items in
+    // presentation order, unlike metadata in sorted key
+    // order: the same items reordered -- a cart serialized
+    // from a map, a retry rebuilt from stored rows --
+    // conflicted under one store key instead of replaying,
+    // inviting a second checkout under a fresh key. Items
+    // fingerprint as a sorted multiset now (checkout-v4):
+    // reordering replays, while splitting an item into two
+    // or repricing one still conflicts.
+    let original = sample_session()
+    let items = sample_items()
+    let reordered = sample_session()
+    reordered.line_items = [items[1].clone(), items[0].clone()]
+    assert checkout_fingerprint(original)
+        == checkout_fingerprint(reordered)
+    let split = sample_session()
+    split.line_items = [
+        LineItem { name: "Notebook", quantity: 1, unit_amount: usd(1250) },
+        LineItem { name: "Notebook", quantity: 1, unit_amount: usd(1250) },
+        LineItem { name: "Pen", quantity: 1, unit_amount: usd(499) },
+    ]
+    assert checkout_fingerprint(original)
+        != checkout_fingerprint(split)
+    let repriced = sample_session()
+    repriced.line_items = [
+        LineItem { name: "Pen", quantity: 1, unit_amount: usd(500) },
+        LineItem { name: "Notebook", quantity: 2, unit_amount: usd(1250) },
+    ]
+    assert checkout_fingerprint(original)
+        != checkout_fingerprint(repriced)
+    let store = test_store()
+    let lease = lease_from(store.begin(
+        "cust_42", "checkout_reorder-key",
+        checkout_fingerprint(original), 1000, 3600,
+    ))
+    assert store.begin(
+        "cust_42", "checkout_reorder-key",
+        checkout_fingerprint(reordered), 1001, 3600,
+    ) is .Ok(.InProgress)
+    assert store.complete(lease, "cs_1001", 1100, 3600) is .Ok(())
+    assert store.begin(
+        "cust_42", "checkout_reorder-key",
+        checkout_fingerprint(reordered), 1101, 3600,
+    ) is .Ok(.Replay(_))
+    assert store.begin(
+        "cust_42", "checkout_reorder-key",
+        checkout_fingerprint(split), 1102, 3600,
+    ) is .Ok(.Conflict)
 }
